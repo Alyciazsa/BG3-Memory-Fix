@@ -689,6 +689,61 @@ bool TestRealPeImageScan(const std::wstring& exePath, const char* label) {
     return ok;
 }
 
+bool TestLateAttachArenaInjection() {
+    std::vector<uint8_t> gaBuf(bg3fix::kGlobalAllocatorSize, 0);
+    uint8_t* ga = gaBuf.data();
+    InitializeCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+
+    constexpr uint64_t kFakeArena = 0x0000020000000000ULL;
+    constexpr uint64_t kArenaSize = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    bg3fix::CommitState cs{};
+    cs.base = kFakeArena;
+    cs.end = kFakeArena + kArenaSize;
+    std::atomic<bool> pending{true};
+
+    // Case 1: rem > 0 -> must NOT inject yet
+    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetChunksArray) = 0x11110000ULL;
+    *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount) = 1;
+    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 10;
+    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetAltRemSuperpages) = 0;
+    if (bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || !pending.load()) {
+        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+        std::printf("FAIL: LateAttach injected while rem > 0\n");
+        return false;
+    }
+
+    // Case 2: rem == 0 && altRem == 0 -> injects into chunks[1], chunkCount=2, clears pending
+    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 0;
+    if (!bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || pending.load()) {
+        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+        std::printf("FAIL: LateAttach failed to inject when rem==0 && altRem==0\n");
+        return false;
+    }
+    const int32_t count = *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount);
+    const uint64_t slot1 = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetChunksArray + 8);
+    const uint64_t curSp = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetCurSuperpage);
+    const uint64_t remSp = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages);
+    if (count != 2 || slot1 != kFakeArena || curSp != kFakeArena || remSp != (kArenaSize >> 17)) {
+        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+        std::printf("FAIL: LateAttach state mismatch count=%d\n", count);
+        return false;
+    }
+
+    // Case 3: chunkCount >= 16 -> refuses injection and clears pending
+    *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount) = 16;
+    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 0;
+    pending.store(true);
+    if (bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || pending.load()) {
+        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+        std::printf("FAIL: LateAttach should refuse when chunkCount >= 16\n");
+        return false;
+    }
+
+    DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+    std::printf("PASS: Late-attach YANML arena injection\n");
+    return true;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -699,6 +754,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!TestPeIdentityAndLogBuffer()) return 1;
     if (!TestUniversalAobScannerUnit()) return 1;
     if (!TestLiveLoadUnloadRejection()) return 1;
+    if (!TestLateAttachArenaInjection()) return 1;
 
     std::wstring bg3BinDir;
     for (int i = 1; i + 1 < argc; ++i) {

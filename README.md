@@ -210,8 +210,10 @@ Yes, with caveats:
 - Physical RAM used = **exact memory BG3 + Windows actually touch**, nothing extra.
 - With **16 GB RAM** + a heavy modlist where BG3 commits `6–8+ GiB` and Windows + GPU + Discord/browser are running, Windows will page inactive background pages to your **SSD pagefile** instead of crashing BG3 at `5.375 GiB`. Closing heavy browser tabs helps keep frame times smooth if physical RAM fills up.
 
-### 4. Which editions & updates are supported?
+### 4. Which loaders, editions & updates are supported?
+- **Loaders (`v1.0.1`+):** Works with both the original **[Native Mod Loader (`bink2w64.dll`)](https://www.nexusmods.com/baldursgate3/mods/944)** (`Layer1=ACTIVE`) **and** **Yet Another BG3 Native Mod Loader (YANML)** (`Layer1=ACTIVE(LateAttach)` — automatically injects the `16 GiB` on-demand arena into the next chunk slot even if injected after startup).
 - **Steam & GOG**, **Vulkan (`bg3.exe`)** and **DirectX 11 (`bg3_dx11.exe`)**, tested on Patch 8 (`v4.76.31.656`).
+- **Missing `DETACH` line in `BG3MemFix.log`:** Normal on BG3/DX11 — BG3 often fast-exits via `TerminateProcess` without calling `DLL_PROCESS_DETACH`. As long as `ATTACH` shows `Layer1=ACTIVE` (or `ACTIVE(LateAttach)`) and `Layer2=ACTIVE`, both layers are active for the whole session.
 - Because it scans executable PE sections dynamically using 6 AOB signatures + structural cross-checks, it works automatically across stores and survives minor hotfixes that only shift addresses. If a major future patch alters Larian's allocator code, it **fails closed**, logs the reason in `BG3MemFix.log`, and refuses to patch rather than risking corruption.
 
 ### 5. What does this mod NOT fix?

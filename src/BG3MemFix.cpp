@@ -30,12 +30,18 @@ PfnPoolAlloc gOrigPoolAlloc = nullptr;
 PfnLargeAlloc gLargeAlloc = nullptr;
 std::atomic<bool> gSpillToLarge{false};
 std::atomic<uint64_t> gSpillCount{0};
+std::atomic<bool> gLateAttachPending{false};
 
 bool gLayer1Active = false;
+bool gLayer1LateAttach = false;
 bool gLayer2Active = false;
 wchar_t gLogPath[MAX_PATH]{};
 
 void* __fastcall Hook_GA_AllocSuperpage(void* ga) {
+    if (gLateAttachPending.load(std::memory_order_acquire) && ga == gGA) {
+        bg3fix::TryInjectLateAttachArena(
+            static_cast<uint8_t*>(ga), gCommitState, kChunk0Size, gLateAttachPending);
+    }
     void* p = gOrigGAAllocSuperpage(ga);
     if (p) {
         bg3fix::EnsureSuperpageCommitted(gCommitState, reinterpret_cast<uint64_t>(p));
@@ -163,8 +169,9 @@ void InstallOnAttach(HMODULE hModule) noexcept {
         ? static_cast<uint8_t*>(preAttachGA)
         : reinterpret_cast<uint8_t*>(targets.addrGlobalAllocatorStorage);
 
-    // Install Layer 1 (pre-initialize 16 GiB on-demand chunk[0] + hook GA_AllocSuperpage)
-    // ONLY when ls::GlobalAllocator has not already been initialized before attach.
+    // Install Layer 1:
+    // - Early attach (original NML): pre-initialize 16 GiB chunk[0] before GlobalAllocator exists.
+    // - Late attach (YANML / delayed injectors): reserve 16 GiB arena and inject into next free chunk slot.
     bool hookSuperpageInstalled = false;
     if (preAttachGA == nullptr) {
         bg3fix::ReservedArena arena = bg3fix::ReserveAlignedArena(kChunk0Size, bg3fix::kSuperpageSize);
@@ -213,6 +220,34 @@ void InstallOnAttach(HMODULE hModule) noexcept {
             }
         } else {
             bg3fix::ReleaseReservedArena(arena);
+        }
+    } else {
+        const int32_t curChunks = *reinterpret_cast<const volatile int32_t*>(gGA + bg3fix::kOffsetChunkCount);
+        if (curChunks >= 1 && curChunks < 16) {
+            bg3fix::ReservedArena arena = bg3fix::ReserveAlignedArena(kChunk0Size, bg3fix::kSuperpageSize);
+            if (arena.alignedBase != 0 && (arena.alignedBase & (bg3fix::kSuperpageSize - 1ULL)) == 0) {
+                gCommitState.base = arena.alignedBase;
+                gCommitState.end = arena.alignedBase + kChunk0Size;
+                InitializeSRWLock(&gCommitState.lock);
+                gCommitState.hwm.store(arena.alignedBase, std::memory_order_relaxed);
+                gCommitState.failures.store(0, std::memory_order_relaxed);
+                gLateAttachPending.store(true, std::memory_order_release);
+
+                hookSuperpageInstalled =
+                    bg3fix::WriteNearJmpPatch(fnSuperpage, reinterpret_cast<uint64_t>(detourSuperpage), 5);
+                if (hookSuperpageInstalled) {
+                    gLayer1Active = true;
+                    gLayer1LateAttach = true;
+                } else {
+                    gLateAttachPending.store(false, std::memory_order_release);
+                    gCommitState.base = 0;
+                    gCommitState.end = 0;
+                    gCommitState.hwm.store(0, std::memory_order_relaxed);
+                    bg3fix::ReleaseReservedArena(arena);
+                }
+            } else {
+                bg3fix::ReleaseReservedArena(arena);
+            }
         }
     }
 
@@ -269,7 +304,7 @@ void InstallOnAttach(HMODULE hModule) noexcept {
 
     buf.PutTimestamp();
     buf.PutStr("  Layer1=");
-    buf.PutStr(gLayer1Active ? "ACTIVE" : "SKIPPED");
+    buf.PutStr(gLayer1Active ? (gLayer1LateAttach ? "ACTIVE(LateAttach)" : "ACTIVE") : "SKIPPED");
     buf.PutStr(" PreAttachGA=");
     buf.PutHex(reinterpret_cast<uint64_t>(preAttachGA));
     buf.PutStr(" PostAttachGA=");

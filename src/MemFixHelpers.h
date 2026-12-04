@@ -197,6 +197,42 @@ inline bool ShouldSpillPoolAlloc(
     return false;
 }
 
+// Late-attach Layer 1 injection (for YANML / delayed injectors where GlobalAllocator already exists):
+// waits until the active chunk runs out of superpages (rem == 0 && altRem == 0), then inserts our
+// 16 GiB on-demand arena into chunks[chunkCount++] under GlobalAllocator's CRITICAL_SECTION.
+inline bool TryInjectLateAttachArena(
+    uint8_t* ga,
+    const CommitState& cs,
+    uint64_t arenaSize,
+    std::atomic<bool>& pending) noexcept {
+    if (!ga || cs.base == 0 || !pending.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    auto* const lock = reinterpret_cast<CRITICAL_SECTION*>(ga);
+    EnterCriticalSection(lock);
+    bool injected = false;
+    if (pending.load(std::memory_order_relaxed)) {
+        const uint64_t rem = *reinterpret_cast<const volatile uint64_t*>(ga + kOffsetRemSuperpages);
+        const uint64_t altRem = *reinterpret_cast<const volatile uint64_t*>(ga + kOffsetAltRemSuperpages);
+        if (rem == 0 && altRem == 0) {
+            const int32_t count = *reinterpret_cast<const volatile int32_t*>(ga + kOffsetChunkCount);
+            if (count >= 0 && count < 16) {
+                *reinterpret_cast<uint64_t*>(ga + kOffsetChunksArray + static_cast<size_t>(count) * 8ULL) = cs.base;
+                *reinterpret_cast<int32_t*>(ga + kOffsetChunkCount) = count + 1;
+                *reinterpret_cast<uint64_t*>(ga + kOffsetCurSuperpage) = cs.base;
+                *reinterpret_cast<uint64_t*>(ga + kOffsetRemSuperpages) = arenaSize >> 17;
+                pending.store(false, std::memory_order_release);
+                injected = true;
+            } else {
+                pending.store(false, std::memory_order_release);
+            }
+        }
+    }
+    LeaveCriticalSection(lock);
+    return injected;
+}
+
 // Universal PE executable-section AOB locator & structural verifier for Larian ls::GlobalAllocator.
 // Requires every signature to match uniquely (count == 1) and cross-verifies RIP-relative data
 // offsets, PoolManager offset (+0xE8), 16-chunk cap instruction, and internal call graph edges.
