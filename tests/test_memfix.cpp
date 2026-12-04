@@ -574,19 +574,104 @@ bool TestLiveLoadUnloadRejection() {
     }
 
     std::string curText, prevText;
-    const bool ok = ReadFileToString(logCur, curText) && ReadFileToString(logPrev, prevText);
+    const bool ok = ReadFileToString(logCur, curText);
+    const bool prevExists = ReadFileToString(logPrev, prevText);
     Cleanup();
 
-    if (!ok ||
-        curText.find("ERROR: Unsupported BG3 binary.") == std::string::npos ||
-        prevText.find("ERROR: Unsupported BG3 binary.") == std::string::npos ||
-        curText.find("DETACH") != std::string::npos) {
-        std::printf("FAIL: Unexpected LoadLibrary rejection log behavior\n");
+    // v1.0.2: ONE log file. Both load cycles must be in it, each with its own session header.
+    size_t sessions = 0;
+    size_t errors = 0;
+    for (size_t pos = curText.find("session start"); pos != std::string::npos; pos = curText.find("session start", pos + 1)) {
+        ++sessions;
+    }
+    for (size_t pos = curText.find("ERROR: Unsupported BG3 binary."); pos != std::string::npos;
+         pos = curText.find("ERROR: Unsupported BG3 binary.", pos + 1)) {
+        ++errors;
+    }
+    if (!ok || prevExists || sessions != 2 || errors != 2 ||
+        curText.find("DETACH") != std::string::npos ||
+        curText.find("Crash logger installed") != std::string::npos) {
+        std::printf("FAIL: Unexpected LoadLibrary rejection log behavior (sessions=%zu errors=%zu prev=%d)\n",
+                    sessions, errors, prevExists ? 1 : 0);
         return false;
     }
 
-    std::printf("PASS: Live LoadLibraryW/FreeLibrary safe non-BG3 rejection and log rotation\n");
+    std::printf("PASS: Live LoadLibraryW/FreeLibrary safe non-BG3 rejection, single appended log\n");
     return true;
+}
+
+bool TestSingleLogFileCap() {
+    wchar_t tempRoot[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempRoot) == 0) {
+        std::printf("FAIL: GetTempPathW failed\n");
+        return false;
+    }
+    wchar_t name[64]{};
+    std::swprintf(name, 64, L"bg3memfix_logcap_%lu.log", GetCurrentProcessId());
+    wchar_t prevName[64]{};
+    std::swprintf(prevName, 64, L"bg3memfix_logcap_%lu-prev.log", GetCurrentProcessId());
+    const std::wstring logPath = std::wstring(tempRoot) + name;
+    const std::wstring prevPath = std::wstring(tempRoot) + prevName;
+
+    auto writeBytes = [](const std::wstring& path, size_t bytes) -> bool {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        std::vector<char> block(64 * 1024, 'x');
+        size_t left = bytes;
+        bool okW = true;
+        while (left > 0 && okW) {
+            const DWORD n = static_cast<DWORD>(left < block.size() ? left : block.size());
+            DWORD w = 0;
+            okW = WriteFile(h, block.data(), n, &w, nullptr) && w == n;
+            left -= n;
+        }
+        CloseHandle(h);
+        return okW;
+    };
+    auto fileSize = [](const std::wstring& path) -> int64_t {
+        HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        LARGE_INTEGER sz{};
+        GetFileSizeEx(h, &sz);
+        CloseHandle(h);
+        return sz.QuadPart;
+    };
+
+    bool ok = true;
+    // Under the cap: appended, legacy -prev.log removed.
+    if (!writeBytes(logPath, 1000) || !writeBytes(prevPath, 10)) {
+        std::printf("FAIL: LogCap setup\n");
+        return false;
+    }
+    uint64_t prevBytes = 0;
+    bool wasReset = true;
+    HANDLE h = bg3fix::OpenLogFile(logPath.c_str(), true, 4096, &prevBytes, &wasReset);
+    if (h == INVALID_HANDLE_VALUE) {
+        ok = false;
+    } else {
+        bg3fix::LogLine(h, "hello");
+        CloseHandle(h);
+        if (wasReset || prevBytes != 1000 || fileSize(logPath) <= 1000 || fileSize(prevPath) != -1) ok = false;
+    }
+    // Over the cap: truncated, then appended.
+    if (ok) {
+        writeBytes(logPath, 5000);
+        h = bg3fix::OpenLogFile(logPath.c_str(), true, 4096, &prevBytes, &wasReset);
+        if (h == INVALID_HANDLE_VALUE) {
+            ok = false;
+        } else {
+            bg3fix::LogLine(h, "fresh");
+            CloseHandle(h);
+            const int64_t sz = fileSize(logPath);
+            if (!wasReset || prevBytes != 5000 || sz <= 0 || sz >= 200) ok = false;
+        }
+    }
+    DeleteFileW(logPath.c_str());
+    DeleteFileW(prevPath.c_str());
+    std::printf(ok ? "PASS: Single log file: append, size cap reset, legacy -prev.log removed\n"
+                   : "FAIL: Single log file cap/append behavior\n");
+    return ok;
 }
 
 bool TestRealPeImageScan(const std::wstring& exePath, const char* label) {
@@ -689,59 +774,175 @@ bool TestRealPeImageScan(const std::wstring& exePath, const char* label) {
     return ok;
 }
 
-bool TestLateAttachArenaInjection() {
+bool TestLateAttachSwitch() {
     std::vector<uint8_t> gaBuf(bg3fix::kGlobalAllocatorSize, 0);
     uint8_t* ga = gaBuf.data();
     InitializeCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+    auto u64 = [&](size_t off) -> uint64_t& { return *reinterpret_cast<uint64_t*>(ga + off); };
+    auto i32 = [&](size_t off) -> int32_t& { return *reinterpret_cast<int32_t*>(ga + off); };
+    auto fail = [&](const char* msg) {
+        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
+        std::printf("FAIL: LateAttach switch: %s\n", msg);
+        return false;
+    };
 
-    constexpr uint64_t kFakeArena = 0x0000020000000000ULL;
-    constexpr uint64_t kArenaSize = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-    bg3fix::CommitState cs{};
-    cs.base = kFakeArena;
-    cs.end = kFakeArena + kArenaSize;
+    constexpr uint64_t kChunk0 = 0x0000010000000000ULL;
+    constexpr uint64_t kOldSize = 0x68000000ULL;                 // stock 1664 MiB
+    constexpr uint64_t kExtStart = kChunk0 + kOldSize + 0x40000ULL;
+    constexpr uint64_t kExtEnd = kChunk0 + (16ULL << 30);
+    u64(bg3fix::kOffsetChunksArray) = kChunk0;
+    u64(bg3fix::kOffsetChunk0Size) = kOldSize;
+    i32(bg3fix::kOffsetChunkCount) = 1;
+    u64(bg3fix::kOffsetCurSuperpage) = kChunk0 + kOldSize - 0x20000ULL * 5;
+    u64(bg3fix::kOffsetRemSuperpages) = 5;
     std::atomic<bool> pending{true};
 
-    // Case 1: rem > 0 -> must NOT inject yet
-    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetChunksArray) = 0x11110000ULL;
-    *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount) = 1;
-    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 10;
-    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetAltRemSuperpages) = 0;
-    if (bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || !pending.load()) {
-        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
-        std::printf("FAIL: LateAttach injected while rem > 0\n");
-        return false;
+    // Current chunk still has superpages -> must not switch.
+    if (bg3fix::TrySwitchToChunk0Extension(ga, kExtStart, kExtEnd, pending) || !pending.load()) {
+        return fail("switched while rem > 0");
     }
-
-    // Case 2: rem == 0 && altRem == 0 -> injects into chunks[1], chunkCount=2, clears pending
-    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 0;
-    if (!bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || pending.load()) {
-        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
-        std::printf("FAIL: LateAttach failed to inject when rem==0 && altRem==0\n");
-        return false;
+    // Current chunk empty but the alt run still has superpages -> stock code uses alt first.
+    u64(bg3fix::kOffsetRemSuperpages) = 0;
+    u64(bg3fix::kOffsetAltSuperpage) = 0x0000030000000000ULL;
+    u64(bg3fix::kOffsetAltRemSuperpages) = 3;
+    if (bg3fix::TrySwitchToChunk0Extension(ga, kExtStart, kExtEnd, pending) || !pending.load()) {
+        return fail("switched while alt run usable");
     }
-    const int32_t count = *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount);
-    const uint64_t slot1 = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetChunksArray + 8);
-    const uint64_t curSp = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetCurSuperpage);
-    const uint64_t remSp = *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages);
-    if (count != 2 || slot1 != kFakeArena || curSp != kFakeArena || remSp != (kArenaSize >> 17)) {
-        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
-        std::printf("FAIL: LateAttach state mismatch count=%d\n", count);
-        return false;
+    // Stock code would now allocate a new 256 MiB chunk -> we switch to the extension instead.
+    u64(bg3fix::kOffsetAltRemSuperpages) = 0;
+    if (!bg3fix::TrySwitchToChunk0Extension(ga, kExtStart, kExtEnd, pending) || pending.load()) {
+        return fail("did not switch when chunk exhausted");
     }
-
-    // Case 3: chunkCount >= 16 -> refuses injection and clears pending
-    *reinterpret_cast<int32_t*>(ga + bg3fix::kOffsetChunkCount) = 16;
-    *reinterpret_cast<uint64_t*>(ga + bg3fix::kOffsetRemSuperpages) = 0;
-    pending.store(true);
-    if (bg3fix::TryInjectLateAttachArena(ga, cs, kArenaSize, pending) || pending.load()) {
-        DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
-        std::printf("FAIL: LateAttach should refuse when chunkCount >= 16\n");
-        return false;
+    if (u64(bg3fix::kOffsetCurSuperpage) != kExtStart ||
+        u64(bg3fix::kOffsetRemSuperpages) != ((kExtEnd - kExtStart) >> 17) ||
+        i32(bg3fix::kOffsetChunkCount) != 1 ||                    // chunk table untouched
+        u64(bg3fix::kOffsetChunksArray + 8) != 0 ||
+        u64(bg3fix::kOffsetChunk0Size) != kOldSize) {              // size is published at attach, not here
+        return fail("state mismatch after switch");
+    }
+    // One-shot.
+    u64(bg3fix::kOffsetRemSuperpages) = 0;
+    if (bg3fix::TrySwitchToChunk0Extension(ga, kExtStart, kExtEnd, pending)) {
+        return fail("switched twice");
     }
 
     DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(ga));
-    std::printf("PASS: Late-attach YANML arena injection\n");
+    std::printf("PASS: Late-attach switch to chunk-0 extension (chunk table untouched)\n");
     return true;
+}
+
+bool TestLateAttachReserveChunk0Extension() {
+    constexpr uint64_t kSize0 = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kWant = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kProbe = kSize0 + kWant + 0x200000ULL;
+
+    // Find a free address window, then place a fake "chunk 0" allocation at its start, the way
+    // dlmalloc's mmap path would (128 KiB aligned user block inside a slightly larger allocation).
+    auto placeChunk0 = [&](uint64_t tailSlack, uint64_t& outAllocBase, uint64_t& outChunk0) -> bool {
+        void* probe = VirtualAlloc(nullptr, kProbe, MEM_RESERVE, PAGE_NOACCESS);
+        if (!probe) return false;
+        const uint64_t base = reinterpret_cast<uint64_t>(probe);
+        VirtualFree(probe, 0, MEM_RELEASE);
+        const uint64_t chunk0 = bg3fix::AlignUpU64(base + 0x10ULL, bg3fix::kSuperpageSize);
+        const uint64_t allocSize = (chunk0 - base) + kSize0 + tailSlack;
+        void* a = VirtualAlloc(reinterpret_cast<void*>(base), allocSize, MEM_RESERVE, PAGE_NOACCESS);
+        if (a != reinterpret_cast<void*>(base)) {
+            if (a) VirtualFree(a, 0, MEM_RELEASE);
+            return false;
+        }
+        outAllocBase = base;
+        outChunk0 = chunk0;
+        return true;
+    };
+
+    bool ok = true;
+    const char* why = nullptr;
+
+    // Case 1: free space after chunk 0 -> reserve succeeds and geometry is consistent.
+    {
+        uint64_t allocBase = 0, chunk0 = 0;
+        if (!placeChunk0(0x10000ULL, allocBase, chunk0)) {
+            std::printf("FAIL: LateAttach reserve: could not place fake chunk0\n");
+            return false;
+        }
+        bg3fix::Chunk0Extension ext{};
+        if (!bg3fix::ReserveChunk0Extension(chunk0, kSize0, kSize0 + kWant, ext, why)) {
+            std::printf("FAIL: LateAttach reserve case1: %s\n", why ? why : "?");
+            ok = false;
+        } else if (ext.start < chunk0 + kSize0 || (ext.start & (bg3fix::kSuperpageSize - 1)) != 0 ||
+                   (ext.end & (bg3fix::kSuperpageSize - 1)) != 0 || ext.newChunk0Size != ext.end - chunk0 ||
+                   ext.newChunk0Size > kSize0 + kWant || ext.oldChunk0Size != kSize0 ||
+                   reinterpret_cast<uint64_t>(ext.reserveBase) > ext.start ||
+                   reinterpret_cast<uint64_t>(ext.reserveBase) + ext.reserveSize < ext.end) {
+            std::printf("FAIL: LateAttach reserve case1 geometry\n");
+            ok = false;
+        }
+        bg3fix::ReleaseChunk0Extension(ext);
+        VirtualFree(reinterpret_cast<void*>(allocBase), 0, MEM_RELEASE);
+    }
+
+    // Case 2: something already lives right after chunk 0 -> must refuse.
+    if (ok) {
+        uint64_t allocBase = 0, chunk0 = 0;
+        if (placeChunk0(0x10000ULL, allocBase, chunk0)) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            VirtualQuery(reinterpret_cast<void*>(chunk0), &mbi, sizeof(mbi));
+            const uint64_t allocEnd = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+            void* blocker = VirtualAlloc(reinterpret_cast<void*>(allocEnd), 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+            bg3fix::Chunk0Extension ext{};
+            if (blocker && bg3fix::ReserveChunk0Extension(chunk0, kSize0, kSize0 + kWant, ext, why)) {
+                std::printf("FAIL: LateAttach reserve case2 should refuse (range in use)\n");
+                bg3fix::ReleaseChunk0Extension(ext);
+                ok = false;
+            }
+            if (blocker) VirtualFree(blocker, 0, MEM_RELEASE);
+            VirtualFree(reinterpret_cast<void*>(allocBase), 0, MEM_RELEASE);
+        }
+    }
+
+    // Case 3: chunk 0 sits inside a bigger allocation (others' memory after it) -> must refuse.
+    if (ok) {
+        uint64_t allocBase = 0, chunk0 = 0;
+        if (placeChunk0(8ULL * 1024ULL * 1024ULL, allocBase, chunk0)) {
+            bg3fix::Chunk0Extension ext{};
+            if (bg3fix::ReserveChunk0Extension(chunk0, kSize0, kSize0 + kWant, ext, why)) {
+                std::printf("FAIL: LateAttach reserve case3 should refuse (shared allocation)\n");
+                bg3fix::ReleaseChunk0Extension(ext);
+                ok = false;
+            }
+            VirtualFree(reinterpret_cast<void*>(allocBase), 0, MEM_RELEASE);
+        }
+    }
+
+    if (ok) std::printf("PASS: Late-attach chunk-0 in-place extension reserve (+2 negative guards)\n");
+    return ok;
+}
+
+bool TestAtomicJumpPatch() {
+    // 16-byte-aligned entry (atomic 8-byte path) and an entry at +6 (word-straddling fallback path).
+    uint8_t* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!page) {
+        std::printf("FAIL: AtomicJumpPatch could not allocate\n");
+        return false;
+    }
+    bool ok = true;
+    for (const size_t entry : {size_t(0x10), size_t(0x26), size_t(0x33)}) {
+        uint8_t* fn = page + entry;
+        for (size_t i = 0; i < 16; ++i) fn[i] = 0xCC;
+        fn[5] = 0x11; // byte after the 5-byte patch must survive
+        const uint8_t before = fn[-1];
+        const uint64_t target = reinterpret_cast<uint64_t>(fn) + 0x200;
+        if (!bg3fix::WriteNearJmpPatch(reinterpret_cast<uint64_t>(fn), target, 5)) { ok = false; break; }
+        int32_t rel = 0;
+        std::memcpy(&rel, fn + 1, 4);
+        if (fn[0] != 0xE9 || rel != 0x1FB || fn[5] != 0x11 || fn[-1] != before) {
+            ok = false;
+            break;
+        }
+    }
+    VirtualFree(page, 0, MEM_RELEASE);
+    std::printf(ok ? "PASS: Atomic/straddling near-jump patch\n" : "FAIL: Atomic/straddling near-jump patch\n");
+    return ok;
 }
 
 } // namespace
@@ -754,7 +955,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!TestPeIdentityAndLogBuffer()) return 1;
     if (!TestUniversalAobScannerUnit()) return 1;
     if (!TestLiveLoadUnloadRejection()) return 1;
-    if (!TestLateAttachArenaInjection()) return 1;
+    if (!TestSingleLogFileCap()) return 1;
+    if (!TestLateAttachSwitch()) return 1;
+    if (!TestLateAttachReserveChunk0Extension()) return 1;
+    if (!TestAtomicJumpPatch()) return 1;
 
     std::wstring bg3BinDir;
     for (int i = 1; i + 1 < argc; ++i) {

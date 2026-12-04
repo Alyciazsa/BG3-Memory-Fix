@@ -8,7 +8,7 @@ $Root       = $PSScriptRoot
 $BuildDir   = Join-Path $Root 'build'
 $ReleaseDir = Join-Path $Root 'release'
 $StageDir   = Join-Path $ReleaseDir 'stage'
-$ShareZip   = Join-Path $ReleaseDir 'BG3MemFix_v1.0.1_Universal.zip'
+$ShareZip   = Join-Path $ReleaseDir 'BG3MemFix_v1.0.2_Universal.zip'
 
 New-Item -ItemType Directory -Path $BuildDir   -Force | Out-Null
 New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null

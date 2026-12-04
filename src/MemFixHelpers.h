@@ -197,40 +197,229 @@ inline bool ShouldSpillPoolAlloc(
     return false;
 }
 
-// Late-attach Layer 1 injection (for YANML / delayed injectors where GlobalAllocator already exists):
-// waits until the active chunk runs out of superpages (rem == 0 && altRem == 0), then inserts our
-// 16 GiB on-demand arena into chunks[chunkCount++] under GlobalAllocator's CRITICAL_SECTION.
-inline bool TryInjectLateAttachArena(
+// ---------------------------------------------------------------------------------------------
+// Late attach (YANML / delayed injectors): the game has already built its GlobalAllocator.
+//
+// Why we must NOT put an extra chunk into chunks[1..15]:
+//   The game decides "is this pointer pool memory?" with a range test over the chunk table:
+//     chunk 0   : [chunks[0], chunks[0] + *(GA+0xD0))       <- size read from the allocator
+//     chunk 1..n: [chunks[i], chunks[i] + 0x10000000)        <- 256 MiB HARD-CODED
+//   That test is a real function (GA_IsPoolPointer) but is also inlined ~18,000 times all over
+//   bg3.exe (every operator delete / msize path), so it cannot be hooked. A 16 GiB arena placed in
+//   slot >= 1 is only recognised for its first 256 MiB; every pool block above that is freed through
+//   the dlmalloc path instead -> heap corruption -> crash (v1.0.1 "save load dies at ~83%").
+//
+// What is safe: chunk 0 is the only chunk whose size the game reads at run time. So we grow chunk 0
+// in place: reserve the free address range that directly follows chunk 0's own allocation, raise
+// *(GA+0xD0) to cover it, and when the current chunk runs dry hand out superpages from there.
+// This only works if the address range after chunk 0 is still free; otherwise Layer 1 is skipped
+// (stock behaviour, no corruption).
+// ---------------------------------------------------------------------------------------------
+inline constexpr uint64_t kStockChunkSize = 0x10000000ULL;              // chunks[1..15]: 256 MiB fixed
+inline constexpr uint64_t kAllocGranularity = 0x10000ULL;               // VirtualAlloc base granularity
+inline constexpr uint64_t kMaxChunk0TailSlack = 2ULL * 1024ULL * 1024ULL; // chunk 0 must own its allocation
+inline constexpr uint64_t kMinLateExtension = 1ULL * 1024ULL * 1024ULL * 1024ULL; // not worth it below 1 GiB
+
+struct Chunk0Extension {
+    void* reserveBase = nullptr;   // our MEM_RESERVE block (64 KiB aligned, starts at/after chunk 0's allocation end)
+    uint64_t reserveSize = 0;
+    uint64_t start = 0;            // first extension superpage (128 KiB aligned)
+    uint64_t end = 0;              // one past the last extension superpage
+    uint64_t oldChunk0Size = 0;
+    uint64_t newChunk0Size = 0;    // chunk0 + newChunk0Size == end
+    // Diagnostics, filled as far as the search got (also on failure) for the log.
+    uint64_t allocBase = 0;        // AllocationBase of the block holding chunk 0
+    uint64_t allocEnd = 0;         // end of that block
+    uint64_t nextBase = 0;         // region right after it
+    uint64_t nextSize = 0;
+    uint32_t nextState = 0;        // MEM_FREE / MEM_RESERVE / MEM_COMMIT of that region
+};
+
+// Finds and reserves the address range right after chunk 0's allocation. Pure address-space work:
+// nothing is published to the game here. `maxChunk0Size` caps the grown chunk-0 size.
+inline bool ReserveChunk0Extension(
+    uint64_t chunk0,
+    uint64_t chunk0Size,
+    uint64_t maxChunk0Size,
+    Chunk0Extension& out,
+    const char*& outFailReason) noexcept {
+    out = Chunk0Extension{};
+    outFailReason = nullptr;
+
+    if (chunk0 == 0 || chunk0Size == 0 || (chunk0 & (kSuperpageSize - 1ULL)) != 0 ||
+        (chunk0Size & (kSuperpageSize - 1ULL)) != 0 || chunk0 + chunk0Size < chunk0) {
+        outFailReason = "chunk0 base/size invalid";
+        return false;
+    }
+    if (maxChunk0Size <= chunk0Size) {
+        outFailReason = "chunk0 already at or above target size";
+        return false;
+    }
+    const uint64_t chunk0End = chunk0 + chunk0Size;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<void*>(chunk0), &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State == MEM_FREE) {
+        outFailReason = "chunk0 is not mapped";
+        return false;
+    }
+    const uint64_t allocBase = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+    out.allocBase = allocBase;
+    if (chunk0 - allocBase > kMaxChunk0TailSlack) {
+        outFailReason = "chunk0 shares its allocation (head)";
+        return false;
+    }
+
+    // Walk to the end of the VirtualAlloc allocation that holds chunk 0.
+    uint64_t allocEnd = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+    for (int guard = 0; guard < 65536; ++guard) {
+        MEMORY_BASIC_INFORMATION next{};
+        if (VirtualQuery(reinterpret_cast<void*>(allocEnd), &next, sizeof(next)) != sizeof(next) ||
+            next.State == MEM_FREE || reinterpret_cast<uint64_t>(next.AllocationBase) != allocBase) {
+            break;
+        }
+        allocEnd = reinterpret_cast<uint64_t>(next.BaseAddress) + next.RegionSize;
+    }
+    out.allocEnd = allocEnd;
+    if (allocEnd < chunk0End) {
+        outFailReason = "chunk0 allocation shorter than chunk0 size";
+        return false;
+    }
+    // The tail [chunk0End, allocEnd) becomes part of chunk 0's range. It must be allocator slack only
+    // (dlmalloc mmapped-chunk padding), never another live allocation.
+    if (allocEnd - chunk0End > kMaxChunk0TailSlack) {
+        outFailReason = "chunk0 shares its allocation (tail)";
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION freeInfo{};
+    const bool haveNext =
+        VirtualQuery(reinterpret_cast<void*>(allocEnd), &freeInfo, sizeof(freeInfo)) == sizeof(freeInfo);
+    if (haveNext) {
+        out.nextBase = reinterpret_cast<uint64_t>(freeInfo.BaseAddress);
+        out.nextSize = static_cast<uint64_t>(freeInfo.RegionSize);
+        out.nextState = freeInfo.State;
+    }
+    if (!haveNext || freeInfo.State != MEM_FREE || reinterpret_cast<uint64_t>(freeInfo.BaseAddress) != allocEnd) {
+        outFailReason = "address range after chunk0 is already in use";
+        return false;
+    }
+    const uint64_t freeEnd = allocEnd + static_cast<uint64_t>(freeInfo.RegionSize);
+    const uint64_t reserveAt = AlignUpU64(allocEnd, kAllocGranularity);
+    const uint64_t capEnd = chunk0 + maxChunk0Size;
+    uint64_t reserveEnd = (freeEnd < capEnd) ? freeEnd : capEnd;
+    reserveEnd &= ~(kAllocGranularity - 1ULL);
+    if (reserveEnd <= reserveAt) {
+        outFailReason = "free range after chunk0 too small";
+        return false;
+    }
+    const uint64_t start = AlignUpU64(reserveAt, kSuperpageSize);
+    const uint64_t end = reserveEnd & ~(kSuperpageSize - 1ULL);
+    if (end <= start || end - start < kMinLateExtension) {
+        outFailReason = "free range after chunk0 too small";
+        return false;
+    }
+
+    void* p = VirtualAlloc(
+        reinterpret_cast<void*>(reserveAt),
+        static_cast<SIZE_T>(reserveEnd - reserveAt),
+        MEM_RESERVE,
+        PAGE_NOACCESS);
+    if (p != reinterpret_cast<void*>(reserveAt)) {
+        if (p) {
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        outFailReason = "VirtualAlloc reserve after chunk0 failed";
+        return false;
+    }
+
+    out.reserveBase = p;
+    out.reserveSize = reserveEnd - reserveAt;
+    out.start = start;
+    out.end = end;
+    out.oldChunk0Size = chunk0Size;
+    out.newChunk0Size = end - chunk0;
+    return true;
+}
+
+inline void ReleaseChunk0Extension(Chunk0Extension& ext) noexcept {
+    if (ext.reserveBase) {
+        VirtualFree(ext.reserveBase, 0, MEM_RELEASE);
+    }
+    ext = Chunk0Extension{};
+}
+
+// Called from the GA_AllocSuperpage hook. When the game's current chunk is exhausted (the point where
+// stock code would allocate a new 256 MiB chunk), point the bump cursor at the chunk-0 extension
+// instead. The chunk table and chunk count are left untouched. Mirrors the stock order of checks:
+// the "alt" superpage run is used first if it still has superpages.
+inline bool TrySwitchToChunk0Extension(
     uint8_t* ga,
-    const CommitState& cs,
-    uint64_t arenaSize,
+    uint64_t extStart,
+    uint64_t extEnd,
     std::atomic<bool>& pending) noexcept {
-    if (!ga || cs.base == 0 || !pending.load(std::memory_order_acquire)) {
+    if (!ga || extStart == 0 || extEnd <= extStart || !pending.load(std::memory_order_acquire)) {
         return false;
     }
 
     auto* const lock = reinterpret_cast<CRITICAL_SECTION*>(ga);
     EnterCriticalSection(lock);
-    bool injected = false;
+    bool switched = false;
     if (pending.load(std::memory_order_relaxed)) {
         const uint64_t rem = *reinterpret_cast<const volatile uint64_t*>(ga + kOffsetRemSuperpages);
+        const uint64_t alt = *reinterpret_cast<const volatile uint64_t*>(ga + kOffsetAltSuperpage);
         const uint64_t altRem = *reinterpret_cast<const volatile uint64_t*>(ga + kOffsetAltRemSuperpages);
-        if (rem == 0 && altRem == 0) {
-            const int32_t count = *reinterpret_cast<const volatile int32_t*>(ga + kOffsetChunkCount);
-            if (count >= 0 && count < 16) {
-                *reinterpret_cast<uint64_t*>(ga + kOffsetChunksArray + static_cast<size_t>(count) * 8ULL) = cs.base;
-                *reinterpret_cast<int32_t*>(ga + kOffsetChunkCount) = count + 1;
-                *reinterpret_cast<uint64_t*>(ga + kOffsetCurSuperpage) = cs.base;
-                *reinterpret_cast<uint64_t*>(ga + kOffsetRemSuperpages) = arenaSize >> 17;
-                pending.store(false, std::memory_order_release);
-                injected = true;
-            } else {
-                pending.store(false, std::memory_order_release);
-            }
+        const bool altUsable = (alt != 0 && altRem >= 1);
+        if (rem == 0 && !altUsable) {
+            *reinterpret_cast<volatile uint64_t*>(ga + kOffsetCurSuperpage) = extStart;
+            *reinterpret_cast<volatile uint64_t*>(ga + kOffsetRemSuperpages) = (extEnd - extStart) >> 17;
+            pending.store(false, std::memory_order_release);
+            switched = true;
         }
     }
     LeaveCriticalSection(lock);
-    return injected;
+    return switched;
+}
+
+// Appends two log lines: "GA[<tag>] Count=.. Chunk0Size=.. Cur=.. Rem=.. Alt=.. AltRem=.." and
+// "GA[<tag>] Raw: +off=val ..." (non-zero qwords only). Together they cover the chunk table too, in
+// the range after the CRITICAL_SECTION (0x28..0x100) of the GlobalAllocator header,
+// so a game-built allocator (late attach) can be diffed against one we built ourselves (early attach).
+inline void AppendGaSnapshot(LogBuffer& buf, const char* tag, const uint8_t* ga) noexcept {
+    if (!ga) {
+        return;
+    }
+    buf.PutTimestamp();
+    buf.PutStr("  GA[");
+    buf.PutStr(tag);
+    buf.PutStr("] Count=");
+    const int32_t count = *reinterpret_cast<const volatile int32_t*>(ga + kOffsetChunkCount);
+    buf.PutDec(count >= 0 ? static_cast<uint64_t>(count) : 0ULL);
+    buf.PutStr(" Chunk0Size=");
+    buf.PutHex(*reinterpret_cast<const volatile uint64_t*>(ga + kOffsetChunk0Size));
+    buf.PutStr(" Cur=");
+    buf.PutHex(*reinterpret_cast<const volatile uint64_t*>(ga + kOffsetCurSuperpage));
+    buf.PutStr(" Rem=");
+    buf.PutHex(*reinterpret_cast<const volatile uint64_t*>(ga + kOffsetRemSuperpages));
+    buf.PutStr(" Alt=");
+    buf.PutHex(*reinterpret_cast<const volatile uint64_t*>(ga + kOffsetAltSuperpage));
+    buf.PutStr(" AltRem=");
+    buf.PutHex(*reinterpret_cast<const volatile uint64_t*>(ga + kOffsetAltRemSuperpages));
+    buf.PutStr("\r\n");
+
+    buf.PutTimestamp();
+    buf.PutStr("  GA[");
+    buf.PutStr(tag);
+    buf.PutStr("] Raw:");
+    for (size_t off = 0x28; off < 0x100; off += 8) {
+        const uint64_t v = *reinterpret_cast<const volatile uint64_t*>(ga + off);
+        if (v != 0) {
+            buf.PutStr(" +");
+            buf.PutHex(off);
+            buf.PutChar('=');
+            buf.PutHex(v);
+        }
+    }
+    buf.PutStr("\r\n");
 }
 
 // Universal PE executable-section AOB locator & structural verifier for Larian ls::GlobalAllocator.

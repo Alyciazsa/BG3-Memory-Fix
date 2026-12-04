@@ -197,11 +197,26 @@ inline bool EndsWithLogExt(const wchar_t* path, size_t len) noexcept {
            toLower(path[len - 1]) == L'g';
 }
 
-inline HANDLE OpenLogFile(const wchar_t* logPath, bool rotateExisting) noexcept {
+// Opens the ONE log file (no rotation) for appending.
+// With `newSession`: deletes the legacy "<name>-prev.log" left by older versions and, if the log has
+// grown past `resetAboveBytes`, truncates it so it never grows without bound. Everything from the
+// previous run (including its crash record) therefore stays in the same file until the cap is hit.
+inline HANDLE OpenLogFile(
+    const wchar_t* logPath,
+    bool newSession,
+    uint64_t resetAboveBytes = 4ULL * 1024ULL * 1024ULL,
+    uint64_t* outPrevBytes = nullptr,
+    bool* outWasReset = nullptr) noexcept {
+    if (outPrevBytes) {
+        *outPrevBytes = 0;
+    }
+    if (outWasReset) {
+        *outWasReset = false;
+    }
     if (!logPath || logPath[0] == L'\0') {
         return INVALID_HANDLE_VALUE;
     }
-    if (rotateExisting) {
+    if (newSession) {
         size_t len = 0;
         while (len < MAX_PATH && logPath[len] != L'\0') {
             ++len;
@@ -211,17 +226,31 @@ inline HANDLE OpenLogFile(const wchar_t* logPath, bool rotateExisting) noexcept 
             std::memcpy(prevPath, logPath, (len - 4) * sizeof(wchar_t));
             static constexpr wchar_t kPrevSuffix[] = L"-prev.log";
             std::memcpy(prevPath + (len - 4), kPrevSuffix, sizeof(kPrevSuffix));
-            MoveFileExW(logPath, prevPath, MOVEFILE_REPLACE_EXISTING);
+            DeleteFileW(prevPath);
         }
     }
-    return CreateFileW(
-        logPath,
-        FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    constexpr DWORD kAccess = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES;
+    HANDLE h = CreateFileW(logPath, kAccess, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE || !newSession) {
+        return h;
+    }
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0) {
+        const uint64_t bytes = static_cast<uint64_t>(size.QuadPart);
+        if (outPrevBytes) {
+            *outPrevBytes = bytes;
+        }
+        if (bytes > resetAboveBytes) {
+            CloseHandle(h);
+            h = CreateFileW(logPath, kAccess, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (outWasReset) {
+                *outWasReset = (h != INVALID_HANDLE_VALUE);
+            }
+        }
+    }
+    return h;
 }
 
 inline void LogLine(HANDLE hFile, const char* msg) noexcept {
@@ -640,17 +669,42 @@ inline bool WriteNearJmpPatch(uint64_t patchAddr, uint64_t targetAddr, size_t to
     const int32_t rel = static_cast<int32_t>(
         static_cast<int64_t>(targetAddr) - static_cast<int64_t>(patchAddr + 5ULL));
 
+    uint8_t patch[16]{};
+    if (totalBytes > sizeof(patch)) {
+        return false;
+    }
+    patch[0] = 0xE9;
+    std::memcpy(patch + 1, &rel, sizeof(rel));
+    for (size_t i = 5; i < totalBytes; ++i) {
+        patch[i] = 0x90;
+    }
+
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(patchAddr), totalBytes, PAGE_EXECUTE_READWRITE, &oldProt)) {
         return false;
     }
-    auto* dst = reinterpret_cast<uint8_t*>(patchAddr);
-    dst[0] = 0xE9;
-    std::memcpy(dst + 1, &rel, sizeof(rel));
-    for (size_t i = 5; i < totalBytes; ++i) {
-        dst[i] = 0x90;
+
+    // The game is already running other threads when we patch. If the whole patch sits inside one
+    // naturally aligned 8-byte word (true for 16-byte-aligned function entries), publish it with a
+    // single atomic compare-exchange so no thread can ever execute a half-written jump.
+    const uint64_t alignedAddr = patchAddr & ~7ULL;
+    const size_t off = static_cast<size_t>(patchAddr - alignedAddr);
+    if (off + totalBytes <= 8) {
+        auto* const word = reinterpret_cast<volatile LONG64*>(alignedAddr);
+        LONG64 expected = *word;
+        for (;;) {
+            LONG64 desired = expected;
+            std::memcpy(reinterpret_cast<uint8_t*>(&desired) + off, patch, totalBytes);
+            const LONG64 prev = InterlockedCompareExchange64(word, desired, expected);
+            if (prev == expected) {
+                break;
+            }
+            expected = prev;
+        }
+    } else {
+        std::memcpy(reinterpret_cast<void*>(patchAddr), patch, totalBytes);
     }
-    FlushInstructionCache(GetCurrentProcess(), dst, totalBytes);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patchAddr), totalBytes);
     VirtualProtect(reinterpret_cast<void*>(patchAddr), totalBytes, oldProt, &oldProt);
     return true;
 }

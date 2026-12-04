@@ -2,6 +2,17 @@
 
 All notable changes to **BG3 Memory Fix (`00_BG3MemFix.dll`)** are documented in this file.
 
+## [1.0.2] - 2026-12-05
+
+### Fixed
+- **Late attach (YAML loader / delayed injectors) corrupted the heap and crashed save loads (~83%).** v1.0.1 put its 16 GiB arena into `chunks[1..15]`, but the game hard-codes 256 MiB for those slots in its pointer-range check (`GA_IsPoolPointer`, also inlined ~18,000 times), so pool blocks above the first 256 MiB were freed through dlmalloc. Late attach now **grows chunk 0 in place** (the only chunk whose size, `GA+0xD0`, the game reads at run time) into the free address range directly after it, and only switches the bump cursor there when the current stock chunk runs out. If that range is not free, Layer 1 is skipped (stock behaviour, no corruption) and the log says so.
+- Hook installation publishes the 5-byte jump atomically (threads are already running on late attach).
+
+### Changed
+- **One log file.** `BG3MemFix.log` is appended per session (no more `BG3MemFix-prev.log`; the old file is deleted) and is reset only when it exceeds 4 MiB at startup, so the session that crashed is still there after the next launch.
+- **Verbose diagnostics:** session header (version/build, PID, exe/DLL paths, command line, OS build, CPUs, physical/commit memory), every module loaded before us and every module loaded later (`MODULE+`), full GlobalAllocator dump (chunk table + raw header) at attach/detach, late-attach decision details, events for new stock chunks, every 512 MiB of arena commit, Layer 2 latch, commit failures (with GetLastError), a 30 s heartbeat (allocator + system/process memory), and a **first-chance crash record** (code, module+offset, AV target, registers, allocator state, memory, unwound stack) for up to 8 fatal-class exceptions per session. The crash logger never handles exceptions, so the game's own crash handling is unchanged.
+- DLL is pinned once hooks/crash logger are installed.
+
 ## [1.0.0] - 2026-11-24
 
 ### Added

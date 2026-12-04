@@ -8,12 +8,15 @@
 
 #include "CommonHelpers.h"
 #include "MemFixHelpers.h"
+#include "DiagLog.h"
 
 namespace {
 
+constexpr char kVersion[] = "v1.0.2";
 constexpr uint64_t kChunk0Size = 16ULL * 1024ULL * 1024ULL * 1024ULL; // 16 GiB virtual arena
 constexpr size_t kRelaySize = 0x1000;                                 // 1 page: trampolines + detours (RX)
 constexpr size_t kMaxExecSections = 16;
+constexpr unsigned kCommitMilestoneShift = 29;                         // log every 512 MiB committed
 
 using PfnGAAllocSuperpage = void*(__fastcall*)(void* ga);
 using PfnPoolManagerCtor = void(__fastcall*)(void* poolMgr);
@@ -21,7 +24,7 @@ using PfnPoolBindBackend = void(__fastcall*)(void* poolMgr, void* ga);
 using PfnPoolAlloc = void*(__fastcall*)(void* poolMgr, size_t size, size_t align, size_t* outWaste);
 using PfnLargeAlloc = void*(__fastcall*)(size_t size, size_t align);
 
-// Shared state touched inside allocator hooks (zero heap alloc / zero I/O).
+// Shared state touched inside allocator hooks (zero heap alloc).
 bg3fix::CommitState gCommitState{};
 uint8_t* gGA = nullptr;
 uint8_t* gRelay = nullptr;
@@ -36,15 +39,189 @@ bool gLayer1Active = false;
 bool gLayer1LateAttach = false;
 bool gLayer2Active = false;
 wchar_t gLogPath[MAX_PATH]{};
+bg3fix::Chunk0Extension gLateExt{};          // late attach: reserved range directly after chunk 0
+const char* gLateSkipReason = nullptr;       // late attach: why Layer 1 was not enabled
+std::atomic<bool> gLateSwitched{false};      // late attach: bump cursor moved into the extension
+std::atomic<bool> gCommitFailureLogged{false};
+std::atomic<int32_t> gLastChunkCount{-1};
+std::atomic<uint64_t> gCommitMilestone{0};
+std::atomic<uint64_t> gSuperpageCalls{0};
+HANDLE gHeartbeatThread = nullptr;
 
+// ------------------------------------------------------------------------------------------------
+// GlobalAllocator readers (used by attach/detach/heartbeat/crash lines)
+// ------------------------------------------------------------------------------------------------
+uint64_t GaU64(size_t off) noexcept {
+    return gGA ? *reinterpret_cast<const volatile uint64_t*>(gGA + off) : 0ULL;
+}
+int32_t GaCount() noexcept {
+    return gGA ? *reinterpret_cast<const volatile int32_t*>(gGA + bg3fix::kOffsetChunkCount) : 0;
+}
+uint64_t CommittedBytes() noexcept {
+    const uint64_t b = gCommitState.base;
+    const uint64_t h = gCommitState.hwm.load(std::memory_order_relaxed);
+    return (b != 0 && h > b) ? (h - b) : 0ULL;
+}
+
+// Compact one-line allocator + layer state. Lock-free reads only (also used by the crash handler).
+void AppendState(bg3fix::LogBuffer& b) noexcept {
+    const int32_t count = GaCount();
+    b.PutStr(" GA=");
+    b.PutHex(reinterpret_cast<uint64_t>(gGA));
+    b.PutStr(" chunks=");
+    b.PutDec(count >= 0 ? static_cast<uint64_t>(count) : 0ULL);
+    b.PutStr(" chunk0Size=");
+    b.PutHex(GaU64(bg3fix::kOffsetChunk0Size));
+    b.PutStr(" cur=");
+    b.PutHex(GaU64(bg3fix::kOffsetCurSuperpage));
+    b.PutStr(" rem=");
+    b.PutDec(GaU64(bg3fix::kOffsetRemSuperpages));
+    b.PutStr(" alt=");
+    b.PutHex(GaU64(bg3fix::kOffsetAltSuperpage));
+    b.PutStr(" altRem=");
+    b.PutDec(GaU64(bg3fix::kOffsetAltRemSuperpages));
+    b.PutStr(" | L1=");
+    b.PutStr(gLayer1Active ? (gLayer1LateAttach ? "late" : "early") : "off");
+    b.PutStr(" committed=");
+    bg3diag::PutMiB(b, CommittedBytes());
+    b.PutStr(" commitFail=");
+    b.PutDec(gCommitState.failures.load(std::memory_order_relaxed));
+    b.PutStr(" superpages=");
+    b.PutDec(gSuperpageCalls.load(std::memory_order_relaxed));
+    b.PutStr(" lateExtInUse=");
+    b.PutDec(gLateSwitched.load(std::memory_order_relaxed) ? 1ULL : 0ULL);
+    b.PutStr(" | L2=");
+    b.PutStr(gLayer2Active ? (gSpillToLarge.load(std::memory_order_relaxed) ? "LATCHED" : "armed") : "off");
+    b.PutStr(" spills=");
+    b.PutDec(gSpillCount.load(std::memory_order_relaxed));
+}
+
+void LogGaDump(const char* tag) noexcept {
+    if (!gGA) {
+        return;
+    }
+    bg3fix::LogBuffer b;
+    bg3diag::Begin(b);
+    b.PutStr("GA[");
+    b.PutStr(tag);
+    b.PutStr("]");
+    AppendState(b);
+    bg3diag::End(b);
+
+    bg3diag::Begin(b);
+    b.PutStr("GA[");
+    b.PutStr(tag);
+    b.PutStr("] chunk table:");
+    const int32_t count = GaCount();
+    for (int32_t i = 0; i < 16; ++i) {
+        const uint64_t c = GaU64(bg3fix::kOffsetChunksArray + static_cast<size_t>(i) * 8ULL);
+        if (c == 0 && i >= count) {
+            continue;
+        }
+        b.PutStr(" [");
+        b.PutDec(static_cast<uint64_t>(i));
+        b.PutStr("]=");
+        b.PutHex(c);
+        b.PutChar('+');
+        b.PutHex(i == 0 ? GaU64(bg3fix::kOffsetChunk0Size) : bg3fix::kStockChunkSize);
+    }
+    bg3diag::End(b);
+
+    bg3diag::Begin(b);
+    b.PutStr("GA[");
+    b.PutStr(tag);
+    b.PutStr("] raw:");
+    for (size_t off = 0x28; off < 0x100; off += 8) {
+        const uint64_t v = GaU64(off);
+        if (v != 0) {
+            b.PutStr(" +");
+            b.PutHex(off);
+            b.PutChar('=');
+            b.PutHex(v);
+        }
+    }
+    bg3diag::End(b);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Hook-side events (cold, noinline, stack-only)
+// ------------------------------------------------------------------------------------------------
+__declspec(noinline) void LogEvent(const char* what) noexcept {
+    bg3fix::LogBuffer b;
+    bg3diag::Begin(b);
+    b.PutStr(what);
+    AppendState(b);
+    bg3diag::PutMemoryStatus(b);
+    bg3diag::End(b);
+}
+
+__declspec(noinline) void LogChunkAdded(int32_t prevCount, int32_t newCount) noexcept {
+    bg3fix::LogBuffer b;
+    bg3diag::Begin(b);
+    b.PutStr("CHUNK game added a stock 256 MiB chunk: count ");
+    b.PutDec(prevCount >= 0 ? static_cast<uint64_t>(prevCount) : 0ULL);
+    b.PutStr(" -> ");
+    b.PutDec(newCount >= 0 ? static_cast<uint64_t>(newCount) : 0ULL);
+    if (newCount >= 1 && newCount <= 16) {
+        b.PutStr(" base=");
+        b.PutHex(GaU64(bg3fix::kOffsetChunksArray + static_cast<size_t>(newCount - 1) * 8ULL));
+    }
+    if (newCount >= 16) {
+        b.PutStr(" (LAST SLOT - stock pool ceiling reached after this one)");
+    }
+    bg3diag::End(b);
+    LogEvent("CHUNK state:");
+}
+
+__declspec(noinline) void LogCommitFailure(uint64_t superpage, DWORD lastError) noexcept {
+    bg3fix::LogBuffer b;
+    bg3diag::Begin(b);
+    b.PutStr("COMMIT FAILED for superpage ");
+    b.PutHex(superpage);
+    b.PutStr(" GetLastError=");
+    b.PutDec(lastError);
+    b.PutStr(" (1455 = paging file too small). Returning NULL to the game: expect an access violation"
+             " near address 0 right after this line.");
+    bg3diag::End(b);
+    LogEvent("COMMIT FAILED state:");
+}
+
+// ------------------------------------------------------------------------------------------------
+// Hooks
+// ------------------------------------------------------------------------------------------------
 void* __fastcall Hook_GA_AllocSuperpage(void* ga) {
     if (gLateAttachPending.load(std::memory_order_acquire) && ga == gGA) {
-        bg3fix::TryInjectLateAttachArena(
-            static_cast<uint8_t*>(ga), gCommitState, kChunk0Size, gLateAttachPending);
+        if (bg3fix::TrySwitchToChunk0Extension(
+                static_cast<uint8_t*>(ga), gLateExt.start, gLateExt.end, gLateAttachPending)) {
+            gLateSwitched.store(true, std::memory_order_release);
+            LogEvent("LATE stock chunk exhausted -> now serving superpages from the chunk-0 extension:");
+        }
     }
     void* p = gOrigGAAllocSuperpage(ga);
-    if (p) {
-        bg3fix::EnsureSuperpageCommitted(gCommitState, reinterpret_cast<uint64_t>(p));
+    gSuperpageCalls.fetch_add(1ULL, std::memory_order_relaxed);
+    if (p && !bg3fix::EnsureSuperpageCommitted(gCommitState, reinterpret_cast<uint64_t>(p))) {
+        // Never hand the game a superpage whose backing pages are not committed: that turns an
+        // out-of-memory condition into a random access violation somewhere else.
+        const DWORD err = GetLastError();
+        if (!gCommitFailureLogged.exchange(true, std::memory_order_relaxed)) {
+            LogCommitFailure(reinterpret_cast<uint64_t>(p), err);
+        }
+        return nullptr;
+    }
+
+    if (ga == gGA) {
+        const int32_t count = GaCount();
+        if (count != gLastChunkCount.load(std::memory_order_relaxed)) {
+            const int32_t prev = gLastChunkCount.exchange(count, std::memory_order_relaxed);
+            if (prev != count && prev >= 0) {
+                LogChunkAdded(prev, count);
+            }
+        }
+    }
+    const uint64_t milestone = CommittedBytes() >> kCommitMilestoneShift;
+    uint64_t seen = gCommitMilestone.load(std::memory_order_relaxed);
+    if (milestone > seen && gCommitMilestone.compare_exchange_strong(seen, milestone, std::memory_order_relaxed)) {
+        LogEvent("COMMIT milestone (every 512 MiB of Layer 1 arena):");
     }
     return p;
 }
@@ -54,35 +231,66 @@ void* __fastcall Hook_Pool_Alloc(void* poolMgr, size_t size, size_t align, size_
         if (outWaste) {
             *outWaste = 0;
         }
-        gSpillCount.fetch_add(1ULL, std::memory_order_relaxed);
+        const uint64_t n = gSpillCount.fetch_add(1ULL, std::memory_order_relaxed);
+        if (n == 0 || ((n + 1ULL) & n) == 0) { // first spill, then at powers of two
+            LogEvent(n == 0 ? "LAYER2 latched: all 16 chunks nearly full, small pool allocations now go to Large_Alloc:"
+                            : "LAYER2 spill count reached a power of two:");
+        }
         return gLargeAlloc(size, align);
     }
 
     return gOrigPoolAlloc(poolMgr, size, align, outWaste);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Heartbeat: allocator + memory state every 30 s, and any module loaded after us.
+// ------------------------------------------------------------------------------------------------
+DWORD WINAPI HeartbeatThread(LPVOID) {
+    bool budgetNoticeWritten = false;
+    for (;;) {
+        Sleep(bg3diag::kHeartbeatMs);
+        if (!bg3diag::PeriodicBudgetLeft()) {
+            if (!budgetNoticeWritten) {
+                bg3diag::Line("HEARTBEAT stopped: this session already wrote 16 MiB of log. Events and crashes are still logged.");
+                budgetNoticeWritten = true;
+            }
+            bg3diag::RefreshModuleTable(false, false); // keep crash symbolisation current, silently
+            continue;
+        }
+        LogEvent("HEARTBEAT");
+        bg3diag::RefreshModuleTable(false, true);
+    }
+}
+
+void CloseLogAfterError() noexcept {
+    if (bg3diag::gLog != INVALID_HANDLE_VALUE) {
+        CloseHandle(bg3diag::gLog);
+        bg3diag::gLog = INVALID_HANDLE_VALUE;
+    }
+}
+
 void InstallOnAttach(HMODULE hModule) noexcept {
     bg3fix::BuildLogPath(hModule, L"BG3MemFix.log", gLogPath);
-    HANDLE hLog = bg3fix::OpenLogFile(gLogPath, true);
+    uint64_t prevLogBytes = 0;
+    bool logWasReset = false;
+    bg3diag::gLog = bg3fix::OpenLogFile(gLogPath, true, bg3diag::kLogMaxBytesAtStart, &prevLogBytes, &logWasReset);
+    bg3diag::LogSessionHeader(kVersion, hModule, prevLogBytes, logWasReset);
 
     const HMODULE hExe = GetModuleHandleW(nullptr);
     const uint64_t base = reinterpret_cast<uint64_t>(hExe);
     wchar_t exePathBuf[MAX_PATH]{};
     const wchar_t* exeName = bg3fix::GetModuleBaseName(hExe, exePathBuf);
 
+    bg3fix::LogBuffer b;
     bg3fix::PeImageIdentity id{};
     if (!bg3fix::ReadPeImageIdentity(base, id)) {
-        bg3fix::LogBuffer buf;
-        buf.PutTimestamp();
-        buf.PutStr("ERROR: Unsupported BG3 binary (invalid PE header). Exe=");
-        buf.PutWideAsAscii(exeName);
-        buf.PutStr(" ImageBase=");
-        buf.PutHex(base);
-        buf.PutStr("\r\n");
-        buf.FlushToFile(hLog);
-        if (hLog != INVALID_HANDLE_VALUE) {
-            CloseHandle(hLog);
-        }
+        bg3diag::Begin(b);
+        b.PutStr("ERROR: Unsupported BG3 binary (invalid PE header). Exe=");
+        b.PutWideAsAscii(exeName);
+        b.PutStr(" ImageBase=");
+        b.PutHex(base);
+        bg3diag::End(b);
+        CloseLogAfterError();
         return;
     }
 
@@ -95,26 +303,63 @@ void InstallOnAttach(HMODULE hModule) noexcept {
     const bool resolved = bg3fix::ResolveMemTargets(base, id.sizeOfImage, execSecs, secCount, targets, failReason);
     const ULONGLONG scanMs = GetTickCount64() - t0;
 
+    bg3diag::Begin(b);
+    b.PutStr("Exe=");
+    b.PutWideAsAscii(exeName);
+    b.PutStr(" Base=");
+    b.PutHex(base);
+    b.PutStr(" TimeDateStamp=");
+    b.PutHex(id.timeDateStamp, 8);
+    b.PutStr(" SizeOfImage=");
+    b.PutHex(id.sizeOfImage, 8);
+    b.PutStr(" ExecSections=");
+    b.PutDec(secCount);
+    b.PutStr(" ScanMs=");
+    b.PutDec(scanMs);
+    bg3diag::End(b);
+
     if (!resolved) {
-        bg3fix::LogBuffer buf;
-        buf.PutTimestamp();
-        buf.PutStr("ERROR: Unsupported BG3 binary. Exe=");
-        buf.PutWideAsAscii(exeName);
-        buf.PutStr(" ImageBase=");
-        buf.PutHex(base);
-        buf.PutStr(" TimeDateStamp=");
-        buf.PutHex(id.timeDateStamp, 8);
-        buf.PutStr(" SizeOfImage=");
-        buf.PutHex(id.sizeOfImage, 8);
-        buf.PutStr(" Reason=");
-        buf.PutStr(failReason ? failReason : "unknown");
-        buf.PutStr("\r\n");
-        buf.FlushToFile(hLog);
-        if (hLog != INVALID_HANDLE_VALUE) {
-            CloseHandle(hLog);
-        }
+        bg3diag::Begin(b);
+        b.PutStr("ERROR: Unsupported BG3 binary. Exe=");
+        b.PutWideAsAscii(exeName);
+        b.PutStr(" Reason=");
+        b.PutStr(failReason ? failReason : "unknown");
+        b.PutStr(". Nothing was patched; the game runs unmodified.");
+        bg3diag::End(b);
+        CloseLogAfterError();
         return;
     }
+
+    bg3diag::Begin(b);
+    b.PutStr("ResolvedRVAs GA_Get=");
+    b.PutHex(targets.fnGAGet - base);
+    b.PutStr(" Superpage=");
+    b.PutHex(targets.fnGAAllocSuperpage - base);
+    b.PutStr(" PoolCtor=");
+    b.PutHex(targets.fnPoolManagerCtor - base);
+    b.PutStr(" PoolBind=");
+    b.PutHex(targets.fnPoolBindBackend - base);
+    b.PutStr(" PoolAlloc=");
+    b.PutHex(targets.fnPoolAlloc - base);
+    b.PutStr(" LargeAlloc=");
+    b.PutHex(targets.fnLargeAlloc - base);
+    b.PutStr(" GlobalPtr=");
+    b.PutHex(targets.addrGlobalAllocator - base);
+    b.PutStr(" GlobalBuf=");
+    b.PutHex(targets.addrGlobalAllocatorStorage - base);
+    bg3diag::End(b);
+
+    // From here on the game process is known; record crashes from now on.
+    bg3diag::gAppendState = &AppendState;
+    bg3diag::InstallCrashHandler();
+    {
+        // From now on game code / the exception dispatcher can call into this DLL: never unload it.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&InstallOnAttach), &pinned);
+    }
+    bg3diag::Line(bg3diag::gVehHandle ? "Crash logger installed (vectored, first-chance, never swallows exceptions)."
+                                      : "WARNING: AddVectoredExceptionHandler failed; crashes will not be logged here.");
 
     const uint64_t fnSuperpage = targets.fnGAAllocSuperpage;
     const uint64_t fnPoolAlloc = targets.fnPoolAlloc;
@@ -123,10 +368,7 @@ void InstallOnAttach(HMODULE hModule) noexcept {
 
     gRelay = bg3fix::AllocateNearRelay(base, id.sizeOfImage, minHook, maxHook + 16ULL, kRelaySize);
     if (!gRelay) {
-        bg3fix::LogLine(hLog, "ERROR: Failed to allocate near relay within +-2 GiB.");
-        if (hLog != INVALID_HANDLE_VALUE) {
-            CloseHandle(hLog);
-        }
+        bg3diag::Line("ERROR: Failed to allocate near relay within +-2 GiB. Nothing was patched.");
         return;
     }
     std::memset(gRelay, 0, kRelaySize);
@@ -155,13 +397,16 @@ void InstallOnAttach(HMODULE hModule) noexcept {
     if (!VirtualProtect(gRelay, kRelaySize, PAGE_EXECUTE_READ, &oldRelayProt)) {
         VirtualFree(gRelay, 0, MEM_RELEASE);
         gRelay = nullptr;
-        bg3fix::LogLine(hLog, "ERROR: Failed to protect relay page as PAGE_EXECUTE_READ.");
-        if (hLog != INVALID_HANDLE_VALUE) {
-            CloseHandle(hLog);
-        }
+        bg3diag::Line("ERROR: Failed to protect relay page as PAGE_EXECUTE_READ. Nothing was patched.");
         return;
     }
     FlushInstructionCache(GetCurrentProcess(), gRelay, kRelaySize);
+
+    bg3diag::Begin(b);
+    b.PutStr("Relay=");
+    b.PutHex(reinterpret_cast<uint64_t>(gRelay));
+    b.PutStr(" (trampolines + detours, RX)");
+    bg3diag::End(b);
 
     auto* const globalAllocPtr = reinterpret_cast<PVOID volatile*>(targets.addrGlobalAllocator);
     const PVOID preAttachGA = *globalAllocPtr;
@@ -169,12 +414,32 @@ void InstallOnAttach(HMODULE hModule) noexcept {
         ? static_cast<uint8_t*>(preAttachGA)
         : reinterpret_cast<uint8_t*>(targets.addrGlobalAllocatorStorage);
 
+    bg3diag::Begin(b);
+    b.PutStr("Attach type: ");
+    b.PutStr(preAttachGA ? "LATE (game allocator already built - YAML loader / delayed injector)"
+                         : "EARLY (game allocator not built yet - Native Mod Loader / proxy DLL)");
+    b.PutStr(" PreAttachGA=");
+    b.PutHex(reinterpret_cast<uint64_t>(preAttachGA));
+    bg3diag::End(b);
+    if (preAttachGA) {
+        LogGaDump("before");
+    }
+
     // Install Layer 1:
     // - Early attach (original NML): pre-initialize 16 GiB chunk[0] before GlobalAllocator exists.
-    // - Late attach (YANML / delayed injectors): reserve 16 GiB arena and inject into next free chunk slot.
+    // - Late attach (YANML / delayed injectors): grow chunk 0 in place into the free address range right
+    //   after it (see ReserveChunk0Extension). Never add chunks to slots 1..15: the game hard-codes
+    //   256 MiB for those in ~18k inlined pointer-range checks.
     bool hookSuperpageInstalled = false;
     if (preAttachGA == nullptr) {
         bg3fix::ReservedArena arena = bg3fix::ReserveAlignedArena(kChunk0Size, bg3fix::kSuperpageSize);
+        bg3diag::Begin(b);
+        b.PutStr("EARLY reserve 16 GiB arena: raw=");
+        b.PutHex(reinterpret_cast<uint64_t>(arena.rawBase));
+        b.PutStr(" aligned=");
+        b.PutHex(arena.alignedBase);
+        b.PutStr(arena.rawBase == nullptr ? " FAILED" : " ok");
+        bg3diag::End(b);
         if (arena.alignedBase != 0 && (arena.alignedBase & (bg3fix::kSuperpageSize - 1ULL)) == 0) {
             hookSuperpageInstalled =
                 bg3fix::WriteNearJmpPatch(fnSuperpage, reinterpret_cast<uint64_t>(detourSuperpage), 5);
@@ -208,6 +473,7 @@ void InstallOnAttach(HMODULE hModule) noexcept {
                     InterlockedExchangePointer(globalAllocPtr, gGA);
                     gLayer1Active = true;
                 } else {
+                    bg3diag::Line("EARLY: initial commit failed; restoring stock allocator path.");
                     gCommitState.base = 0;
                     gCommitState.end = 0;
                     gCommitState.hwm.store(0, std::memory_order_relaxed);
@@ -216,37 +482,67 @@ void InstallOnAttach(HMODULE hModule) noexcept {
                     bg3fix::ReleaseReservedArena(arena);
                 }
             } else {
+                bg3diag::Line("EARLY: GA_AllocSuperpage hook install failed.");
                 bg3fix::ReleaseReservedArena(arena);
             }
         } else {
             bg3fix::ReleaseReservedArena(arena);
         }
     } else {
+        gLayer1LateAttach = true;
         const int32_t curChunks = *reinterpret_cast<const volatile int32_t*>(gGA + bg3fix::kOffsetChunkCount);
-        if (curChunks >= 1 && curChunks < 16) {
-            bg3fix::ReservedArena arena = bg3fix::ReserveAlignedArena(kChunk0Size, bg3fix::kSuperpageSize);
-            if (arena.alignedBase != 0 && (arena.alignedBase & (bg3fix::kSuperpageSize - 1ULL)) == 0) {
-                gCommitState.base = arena.alignedBase;
-                gCommitState.end = arena.alignedBase + kChunk0Size;
-                InitializeSRWLock(&gCommitState.lock);
-                gCommitState.hwm.store(arena.alignedBase, std::memory_order_relaxed);
-                gCommitState.failures.store(0, std::memory_order_relaxed);
-                gLateAttachPending.store(true, std::memory_order_release);
+        const uint64_t chunk0 = *reinterpret_cast<const volatile uint64_t*>(gGA + bg3fix::kOffsetChunksArray);
+        const uint64_t chunk0Size = *reinterpret_cast<const volatile uint64_t*>(gGA + bg3fix::kOffsetChunk0Size);
+        bool reserved = false;
+        if (curChunks < 1 || curChunks > 16 || chunk0 == 0) {
+            gLateSkipReason = "game allocator has no chunk 0";
+        } else {
+            reserved = bg3fix::ReserveChunk0Extension(chunk0, chunk0Size, kChunk0Size, gLateExt, gLateSkipReason);
+        }
 
-                hookSuperpageInstalled =
-                    bg3fix::WriteNearJmpPatch(fnSuperpage, reinterpret_cast<uint64_t>(detourSuperpage), 5);
-                if (hookSuperpageInstalled) {
-                    gLayer1Active = true;
-                    gLayer1LateAttach = true;
-                } else {
-                    gLateAttachPending.store(false, std::memory_order_release);
-                    gCommitState.base = 0;
-                    gCommitState.end = 0;
-                    gCommitState.hwm.store(0, std::memory_order_relaxed);
-                    bg3fix::ReleaseReservedArena(arena);
-                }
+        bg3diag::Begin(b);
+        b.PutStr("LATE chunk0=");
+        b.PutHex(chunk0);
+        b.PutStr(" size=");
+        b.PutHex(chunk0Size);
+        b.PutStr(" its allocation=");
+        b.PutHex(gLateExt.allocBase);
+        b.PutStr("..");
+        b.PutHex(gLateExt.allocEnd);
+        b.PutStr(" next region=");
+        b.PutHex(gLateExt.nextBase);
+        b.PutStr(" size=");
+        bg3diag::PutMiB(b, gLateExt.nextSize);
+        b.PutStr(gLateExt.nextState == MEM_FREE ? " FREE"
+                 : (gLateExt.nextState == MEM_RESERVE ? " RESERVED(in use)"
+                 : (gLateExt.nextState == MEM_COMMIT ? " COMMITTED(in use)" : " ?")));
+        bg3diag::End(b);
+
+        if (reserved) {
+            gCommitState.base = reinterpret_cast<uint64_t>(gLateExt.reserveBase);
+            gCommitState.end = gCommitState.base + gLateExt.reserveSize;
+            InitializeSRWLock(&gCommitState.lock);
+            gCommitState.hwm.store(gCommitState.base, std::memory_order_relaxed);
+            gCommitState.failures.store(0, std::memory_order_relaxed);
+
+            // Hook first: with gLateAttachPending == false it is a pure pass-through.
+            hookSuperpageInstalled =
+                bg3fix::WriteNearJmpPatch(fnSuperpage, reinterpret_cast<uint64_t>(detourSuperpage), 5);
+            if (hookSuperpageInstalled) {
+                // Publish under the allocator lock. Widening chunk 0's size first is safe: nothing in
+                // [old chunk0 end, extension end) has been handed out to anyone yet.
+                auto* const lock = reinterpret_cast<CRITICAL_SECTION*>(gGA);
+                EnterCriticalSection(lock);
+                *reinterpret_cast<volatile uint64_t*>(gGA + bg3fix::kOffsetChunk0Size) = gLateExt.newChunk0Size;
+                gLateAttachPending.store(true, std::memory_order_release);
+                LeaveCriticalSection(lock);
+                gLayer1Active = true;
             } else {
-                bg3fix::ReleaseReservedArena(arena);
+                gCommitState.base = 0;
+                gCommitState.end = 0;
+                gCommitState.hwm.store(0, std::memory_order_relaxed);
+                bg3fix::ReleaseChunk0Extension(gLateExt);
+                gLateSkipReason = "GA_AllocSuperpage hook install failed";
             }
         }
     }
@@ -262,111 +558,99 @@ void InstallOnAttach(HMODULE hModule) noexcept {
         gRelay = nullptr;
     }
 
-    const uint64_t reservedMiB = gLayer1Active ? (kChunk0Size / (1024ULL * 1024ULL)) : 0ULL;
-    const uint64_t initCommittedMiB = gLayer1Active
-        ? ((gCommitState.hwm.load(std::memory_order_relaxed) - gCommitState.base) / (1024ULL * 1024ULL))
-        : 0ULL;
+    const uint64_t reservedMiB = !gLayer1Active ? 0ULL
+        : (gLayer1LateAttach ? (gLateExt.reserveSize / (1024ULL * 1024ULL)) : (kChunk0Size / (1024ULL * 1024ULL)));
 
-    bg3fix::LogBuffer buf;
-    buf.PutTimestamp();
-    buf.PutStr("ATTACH ");
-    buf.PutWideAsAscii(exeName);
-    buf.PutStr(" Mode=UniversalAOB Base=");
-    buf.PutHex(base);
-    buf.PutStr(" TS=");
-    buf.PutHex(id.timeDateStamp, 8);
-    buf.PutStr(" Size=");
-    buf.PutHex(id.sizeOfImage, 8);
-    buf.PutStr(" ScanMs=");
-    buf.PutDec(scanMs);
-    buf.PutStr(" Relay=");
-    buf.PutHex(reinterpret_cast<uint64_t>(gRelay));
-    buf.PutStr("\r\n");
+    bg3diag::Begin(b);
+    b.PutStr("Layer1=");
+    b.PutStr(gLayer1Active ? (gLayer1LateAttach ? "ACTIVE(LateAttach:GrowChunk0)" : "ACTIVE")
+                           : (gLayer1LateAttach ? "SKIPPED(LateAttach)" : "SKIPPED"));
+    b.PutStr(" PostAttachGA=");
+    b.PutHex(reinterpret_cast<uint64_t>(*globalAllocPtr));
+    b.PutStr(" ArenaBase=");
+    b.PutHex(gCommitState.base);
+    b.PutStr(" ReservedMiB=");
+    b.PutDec(reservedMiB);
+    b.PutStr(" InitCommittedMiB=");
+    b.PutDec(CommittedBytes() / (1024ULL * 1024ULL));
+    bg3diag::End(b);
 
-    buf.PutTimestamp();
-    buf.PutStr("  ResolvedRVAs GA_Get=");
-    buf.PutHex(targets.fnGAGet - base);
-    buf.PutStr(" Superpage=");
-    buf.PutHex(targets.fnGAAllocSuperpage - base);
-    buf.PutStr(" PoolCtor=");
-    buf.PutHex(targets.fnPoolManagerCtor - base);
-    buf.PutStr(" PoolBind=");
-    buf.PutHex(targets.fnPoolBindBackend - base);
-    buf.PutStr(" PoolAlloc=");
-    buf.PutHex(targets.fnPoolAlloc - base);
-    buf.PutStr(" LargeAlloc=");
-    buf.PutHex(targets.fnLargeAlloc - base);
-    buf.PutStr(" GlobalPtr=");
-    buf.PutHex(targets.addrGlobalAllocator - base);
-    buf.PutStr(" GlobalBuf=");
-    buf.PutHex(targets.addrGlobalAllocatorStorage - base);
-    buf.PutStr("\r\n");
-
-    buf.PutTimestamp();
-    buf.PutStr("  Layer1=");
-    buf.PutStr(gLayer1Active ? (gLayer1LateAttach ? "ACTIVE(LateAttach)" : "ACTIVE") : "SKIPPED");
-    buf.PutStr(" PreAttachGA=");
-    buf.PutHex(reinterpret_cast<uint64_t>(preAttachGA));
-    buf.PutStr(" PostAttachGA=");
-    buf.PutHex(reinterpret_cast<uint64_t>(*globalAllocPtr));
-    buf.PutStr(" Chunk0=");
-    buf.PutHex(gCommitState.base);
-    buf.PutStr(" ReservedMiB=");
-    buf.PutDec(reservedMiB);
-    buf.PutStr(" InitCommittedMiB=");
-    buf.PutDec(initCommittedMiB);
-    buf.PutStr("\r\n");
-
-    buf.PutTimestamp();
-    buf.PutStr("  Layer2=");
-    buf.PutStr(gLayer2Active ? "ACTIVE" : "FAILED");
-    buf.PutStr("\r\n");
-
-    buf.FlushToFile(hLog);
-    if (hLog != INVALID_HANDLE_VALUE) {
-        CloseHandle(hLog);
+    if (gLayer1LateAttach) {
+        bg3diag::Begin(b);
+        if (gLayer1Active) {
+            b.PutStr("LATE chunk0Size ");
+            b.PutHex(gLateExt.oldChunk0Size);
+            b.PutStr(" -> ");
+            b.PutHex(gLateExt.newChunk0Size);
+            b.PutStr(" extension=");
+            b.PutHex(gLateExt.start);
+            b.PutStr("..");
+            b.PutHex(gLateExt.end);
+            b.PutStr(" (");
+            bg3diag::PutMiB(b, gLateExt.end - gLateExt.start);
+            b.PutStr("). Used once the current stock chunk runs out.");
+        } else {
+            b.PutStr("LATE Layer1 not enabled: ");
+            b.PutStr(gLateSkipReason ? gLateSkipReason : "unknown");
+            b.PutStr(". Game keeps the stock pool limit (no corruption). Load 00_BG3MemFix.dll with an early"
+                     " loader (Native Mod Loader) for the full fix.");
+        }
+        bg3diag::End(b);
     }
+
+    bg3diag::Begin(b);
+    b.PutStr("Layer2=");
+    b.PutStr(gLayer2Active ? "ACTIVE" : "FAILED");
+    bg3diag::End(b);
+
+    gLastChunkCount.store(GaCount(), std::memory_order_relaxed);
+    gCommitMilestone.store(CommittedBytes() >> kCommitMilestoneShift, std::memory_order_relaxed);
+    LogGaDump("attach");
+
+    if (gRelay) {
+        gHeartbeatThread = CreateThread(nullptr, 64 * 1024, &HeartbeatThread, nullptr,
+                                        STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        bg3diag::Line(gHeartbeatThread ? "Heartbeat every 30 s enabled." : "WARNING: heartbeat thread not started.");
+    }
+    bg3diag::Line("Attach complete.");
 }
 
-void LogOnDetach() noexcept {
-    if (!gLayer1Active && !gLayer2Active) {
+void LogOnDetach(bool processTerminating) noexcept {
+    if (bg3diag::gLog == INVALID_HANDLE_VALUE) {
         return;
     }
-    HANDLE hLog = bg3fix::OpenLogFile(gLogPath, false);
-    if (hLog == INVALID_HANDLE_VALUE) {
-        return;
-    }
+    bg3fix::LogBuffer b;
+    bg3diag::Begin(b);
+    b.PutStr("DETACH ");
+    b.PutStr(processTerminating ? "(process exit)" : "(FreeLibrary)");
+    b.PutStr(" PeakArenaCommittedMiB=");
+    b.PutDec(CommittedBytes() / (1024ULL * 1024ULL));
+    b.PutStr(" CommitFailures=");
+    b.PutDec(gCommitState.failures.load(std::memory_order_relaxed));
+    b.PutStr(" Layer2Spills=");
+    b.PutDec(gSpillCount.load(std::memory_order_relaxed));
+    b.PutStr(" LateExtInUse=");
+    b.PutDec(gLateSwitched.load(std::memory_order_acquire) ? 1ULL : 0ULL);
+    b.PutStr(" ExceptionsLogged=");
+    b.PutDec(bg3diag::gCrashCount.load(std::memory_order_relaxed));
+    bg3diag::PutMemoryStatus(b);
+    bg3diag::End(b);
+    LogGaDump("detach");
+    bg3diag::Line("==================== session end ====================");
 
-    const uint64_t peakCommittedMiB = gLayer1Active
-        ? ((gCommitState.hwm.load(std::memory_order_relaxed) - gCommitState.base) / (1024ULL * 1024ULL))
-        : 0ULL;
-    const int32_t finalChunks = gGA ? *reinterpret_cast<const volatile int32_t*>(gGA + bg3fix::kOffsetChunkCount) : 0;
-    const uint32_t commitFailures = gCommitState.failures.load(std::memory_order_relaxed);
-    const uint64_t spillCount = gSpillCount.load(std::memory_order_relaxed);
-
-    bg3fix::LogBuffer buf;
-    buf.PutTimestamp();
-    buf.PutStr("DETACH PeakChunk0CommittedMiB=");
-    buf.PutDec(peakCommittedMiB);
-    buf.PutStr(" FinalChunks=");
-    buf.PutDec(finalChunks >= 0 ? static_cast<uint64_t>(finalChunks) : 0ULL);
-    buf.PutStr(" CommitFailures=");
-    buf.PutDec(commitFailures);
-    buf.PutStr(" Layer2Spills=");
-    buf.PutDec(spillCount);
-    buf.PutStr("\r\n");
-    buf.FlushToFile(hLog);
-    CloseHandle(hLog);
+    const HANDLE h = bg3diag::gLog;
+    bg3diag::gLog = INVALID_HANDLE_VALUE;
+    CloseHandle(h);
 }
 
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID reserved) {
     if (ulReasonForCall == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         InstallOnAttach(hModule);
     } else if (ulReasonForCall == DLL_PROCESS_DETACH) {
-        LogOnDetach();
+        LogOnDetach(reserved != nullptr);
     }
     return TRUE;
 }
