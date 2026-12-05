@@ -3,10 +3,11 @@
 [b]Fixes Baldur's Gate 3 crashing at 75%–100% save load or in Act 3 / heavy combat on large modlists (300–700+ mods) — even when your PC still has plenty of free RAM.[/b]
 
 [list]
+[*][b]v1.0.3 = Standalone, no other loader needed:[/b] ships with its own tiny early loader, [url=https://github.com/Alyciazsa/BG3-LoaderFix]BG3 LoaderFix[/url] (`bin\version.dll`). Full fix out of the box, and it works next to Native Mod Loader, Script Extender and YANML.
 [*][b]Universal Support:[/b] Works on [b]Steam & GOG[/b], both [b]Vulkan (`bg3.exe`)[/b] and [b]DirectX 11 (`bg3_dx11.exe`)[/b], via executable-section AOB pattern scanning + structural cross-checks.
 [*][b]All Game Modes:[/b] Explorer, Balanced, Tactician, [b]Honour Mode[/b], Custom, Single-player, and [b]Multiplayer[/b] (does not modify saves or `.pak` checksums).
-[*][b]Zero Extra Physical RAM Wasted:[/b] Reserves a `16 GiB` virtual arena lazily committed on demand in `4 MiB` increments. Uses **default Windows System Managed pagefile on an SSD** (no 30 GB manual pagefile needed!).
-[*][b]100% Open Source (MIT) & Verifiable:[/b] Full C++20 source code, automated tests, and pre-built releases on [url=https://github.com/Alyciazsa/BG3-Memory-Fix]GitHub (`Alyciazsa/BG3-Memory-Fix`)[/url]. Depends strictly on Windows `KERNEL32.DLL` only — zero network calls, zero telemetry, zero VC++ runtime DLLs required by the plugin itself.
+[*][b]Zero Extra Physical RAM Wasted:[/b] Reserves a `16 GiB` virtual arena lazily committed on demand in `4 MiB` increments. Uses the [b]default Windows System Managed pagefile on an SSD[/b] (no 30 GB manual pagefile needed!).
+[*][b]100% Open Source (MIT) & Verifiable:[/b] Full C++20 source code, automated tests, and pre-built releases on [url=https://github.com/Alyciazsa/BG3-Memory-Fix]GitHub (`Alyciazsa/BG3-Memory-Fix`)[/url] and [url=https://github.com/Alyciazsa/BG3-LoaderFix]GitHub (`Alyciazsa/BG3-LoaderFix`)[/url]. Both DLLs depend strictly on Windows `KERNEL32.DLL` — zero network calls, zero telemetry, no VC++ Redistributable needed.
 [/list]
 
 [line]
@@ -14,8 +15,7 @@
 [size=4][b]Requirements (Prerequisites)[/b][/size]
 
 [list=1]
-[*][url=https://www.nexusmods.com/baldursgate3/mods/944][b]Baldur's Gate 3 Native Mod Loader (Nexus #944)[/b][/url] — Required to load DLL plugins from `Baldurs Gate 3\bin\NativeMods\`. [b]This is the loader that gives the full fix.[/b] YANML (Nexus #3052) only gives a partial fix — see [i]Native Mod Loader vs YANML[/i] below.
-[*][url=https://aka.ms/vs/17/release/vc_redist.x64.exe][b]Visual C++ 2015–2022 Redistributable (x64)[/b][/url] — Required by Native Mod Loader (`bink2w64.dll`).
+[*][b]Nothing else to install.[/b] The v1.0.3 zip contains the loader ([url=https://github.com/Alyciazsa/BG3-LoaderFix]BG3 LoaderFix[/url]). [url=https://www.nexusmods.com/baldursgate3/mods/944]Native Mod Loader (Nexus #944)[/url] is [b]optional[/b] now — keep it if your other native mods need it.
 [*][b]Windows Pagefile Enabled (Default System Managed on SSD)[/b] — Do [b]not[/b] disable the Windows pagefile (`No paging file`). Leave Windows on [i]Automatically manage paging file size for all drives[/i].
 [/list]
 
@@ -49,37 +49,39 @@ With `00_BG3MemFix.dll`, live `bg3.exe` cleanly commits past the `5,504 MiB` wal
 
 [line]
 
-[size=4][b]Native Mod Loader vs YANML (v1.0.2)[/b][/size]
+[size=4][b]Built-in Loader: BG3 LoaderFix (v1.0.3)[/b][/size]
 
-[b]Short version: use Native Mod Loader for the full fix. Under YANML the DLL works only partly — Layer 2 and the log work, but Layer 1 (the part that removes the 5.375 GiB ceiling) normally can't be enabled.[/b]
+Layer 1 only works when the DLL loads [b]while the game is still starting[/b], before the game builds its allocator. v1.0.3 brings its own loader for that:
+
+[list]
+[*]`bg3.exe` / `bg3_dx11.exe` load `VERSION.dll` at start-up, just like `bink2w64.dll` (Native Mod Loader) and `DWrite.dll` (Script Extender). Windows takes `bin\version.dll` from the game folder first.
+[*]LoaderFix (`bin\version.dll`) loads everything in `bin\LoaderFix\` at that moment, then passes the normal Windows `version.dll` functions through. It is an [b]added[/b] file — no game file is replaced.
+[*]No other BG3 loader uses this file name, so Native Mod Loader, Script Extender and YANML can all stay installed.
+[/list]
+
+[b]Tested (author's PC, Steam Patch 8, Vulkan, Native Mod Loader + Script Extender also installed):[/b] `Attach type: EARLY ... PreAttachGA=0x0`, `Layer1=ACTIVE` (16 GiB), `Layer2=ACTIVE`, 1,580 MiB committed at the main menu with zero commit failures. Not yet tested on GOG or with YANML installed at the same time — reports welcome.
+
+[line]
+
+[size=4][b]Loaders compared[/b][/size]
 
 [code]
-                      Native Mod Loader               YANML
-DLL loads             while the game is starting      after the game has started
-Game allocator        not built yet (EARLY)           already built (LATE)
-Layer 1 (16 GiB)      ACTIVE                          usually SKIPPED(LateAttach)
-Layer 2 (spill net)   ACTIVE                          ACTIVE
-BG3MemFix.log         yes                             yes
-Allocator ceiling     lifted                          stock 5,504 MiB when Layer 1 is skipped
+                      LoaderFix (v1.0.3 zip)    Native Mod Loader         YANML
+DLL loads             while the game starts     while the game starts     after the game has started
+Game allocator        not built yet (EARLY)     not built yet (EARLY)     already built (LATE)
+Layer 1 (16 GiB)      ACTIVE                    ACTIVE                    usually SKIPPED(LateAttach)
+Layer 2 (spill net)   ACTIVE                    ACTIVE                    ACTIVE
+Allocator ceiling     lifted                    lifted                    stock 5,504 MiB when Layer 1 is skipped
 [/code]
 
-[b]Why it works with Native Mod Loader:[/b] NML loads `NativeMods\*.dll` while `bg3.exe` is still starting, before the game builds its allocator. `00_BG3MemFix.dll` builds the allocator itself with a 16 GiB chunk 0 (committed only as needed). Tested to the main menu with 2,612 MiB used in chunk 0 and zero commit failures.
-
-[b]Why Layer 1 normally can't work with YANML:[/b]
+[b]Why YANML only gives a partial fix:[/b]
 [list=1]
 [*][b]The allocator already exists.[/b] YANML injects plugins after the game has started; the game has already built its allocator with the stock 1,664 MiB chunk 0 and is using it, so it can't be replaced.
-[*][b]Extra chunks can't be bigger than 256 MiB.[/b] The game's "is this pool memory?" check hard-codes 256 MiB for chunks 1–15 and is copied into ~18,000 places in `bg3.exe`, so it can't be hooked. v1.0.1 put a 16 GiB arena into an extra chunk — that corrupted the heap (save loads died at ~83%). [b]v1.0.2 removed that.[/b]
-[*][b]The only safe way is to grow chunk 0 in place[/b] into the free memory right after it. That memory was already in use in [b]all 11[/b] YANML test sessions (once only 266 MiB was free; 1 GiB minimum). The DLL then leaves the game's allocator untouched (no corruption) and logs the reason.
+[*][b]Extra chunks can't be bigger than 256 MiB.[/b] The game's "is this pool memory?" check hard-codes 256 MiB for chunks 1–15 and is copied into ~18,000 places in `bg3.exe`, so it can't be hooked. v1.0.1 put a 16 GiB arena into an extra chunk — that corrupted the heap (save loads died at ~83%). [b]Removed since v1.0.2.[/b]
+[*][b]The only safe way is to grow chunk 0 in place[/b] into the free memory right after it. That memory was already in use in [b]all 11[/b] YANML test sessions. The DLL then leaves the game's allocator untouched (no corruption) and logs the reason.
 [/list]
 
-[b]What still works under YANML:[/b] Layer 2 (once all 16 chunks are nearly full, small pool requests ≤ 2 KiB go to `Large_Alloc`), the full diagnostic log, and Layer 1 in the rare case that the memory after chunk 0 is free (`Layer1=ACTIVE(LateAttach:GrowChunk0)`).
-
-[b]What a partial fix means for you:[/b]
-[list]
-[*]Modlists that stay under 5,504 MiB: no difference.
-[*]Modlists that need more: the stock ceiling of 1,664 MiB + 15 × 256 MiB = 5,504 MiB stays. Layer 2 only reroutes small requests, so you can still get [b]the same 75–100% save-load / late-game crash[/b] this mod exists to prevent — possibly a little later.
-[*]Check `%LOCALAPPDATA%\Larian Studios\Baldur's Gate 3\Plugins\BG3MemFix.log`: `Layer1=SKIPPED(LateAttach)` = partial fix only. Switch to Native Mod Loader for the full fix.
-[/list]
+[b]YANML users:[/b] install the v1.0.3 zip (LoaderFix) and [b]remove[/b] `00_BG3MemFix.dll` from `%LOCALAPPDATA%\Larian Studios\Baldur's Gate 3\Plugins\`. LoaderFix loads the fix early no matter which loader you use for your other mods.
 
 [b]Known YANML issue (not caused by this DLL):[/b] on the author's PC (Patch 8, Vulkan, Script Extender v33, large modlist) the game crashed at ~95% of the main-menu load under YANML (exit code `-36863`, in Larian's Khonsu script engine) — also with `00_BG3MemFix.dll` removed. The same setup reached the main menu under Native Mod Loader.
 
@@ -88,18 +90,37 @@ Allocator ceiling     lifted                          stock 5,504 MiB when Layer
 [size=4][b]Installation[/b][/size]
 
 [list=1]
-[*]Install [url=https://www.nexusmods.com/baldursgate3/mods/944]Native Mod Loader[/url] (`bink2w64.dll` + `bink2w64_original.dll` in `<BG3>\bin\`).
 [*]Close Baldur's Gate 3 completely.
-[*]Extract `bin\NativeMods\00_BG3MemFix.dll` into:
-[code]<BG3 Install Folder>\bin\NativeMods\00_BG3MemFix.dll[/code]
-[b]IMPORTANT: Keep the `00_` filename prefix![/b] Native Mod Loader loads DLLs alphabetically, and `00_` guarantees Layer 1 initializes [i]before[/i] other NativeMods trigger BG3's allocator.
+[*]If you used an older version: delete `00_BG3MemFix.dll` from `bin\NativeMods\` and from YANML's `Plugins` folder ([b]keep only one copy[/b]).
+[*]Extract the zip into your [b]`<BG3 Install Folder>`[/b] (the folder that contains `bin`). You get:
+[code]<BG3 Install Folder>\bin\version.dll                  (BG3 LoaderFix)
+<BG3 Install Folder>\bin\LoaderFix\00_BG3MemFix.dll   (the memory fix)
+<BG3 Install Folder>\bin\LoaderFix\BG3MemFix.ini      (settings)[/code]
 [*]Launch Baldur's Gate 3 (Vulkan or DirectX 11).
-[*]Check `<BG3 Install Folder>\bin\NativeMods\BG3MemFix.log` — you should see `Attach type: EARLY ... PreAttachGA=0x0`, `Layer1=ACTIVE` and `Layer2=ACTIVE`.
+[*]Check `bin\LoaderFix\Logs\BG3MemFix.log` — you should see `Attach type: EARLY ... PreAttachGA=0x0`, `Layer1=ACTIVE` and `Layer2=ACTIVE`.
 [/list]
+
+[b]Prefer Native Mod Loader?[/b] You can still put `00_BG3MemFix.dll` (and `BG3MemFix.ini`) into `bin\NativeMods\` instead — also a full fix. Keep the `00_` prefix and don't install it in both places.
+
+[b]Uninstall:[/b] delete `bin\LoaderFix\00_BG3MemFix.dll` and `bin\LoaderFix\BG3MemFix.ini`. If nothing else is left in `bin\LoaderFix\`, also delete `bin\version.dll` and the `bin\LoaderFix\` folder.
+
+[line]
+
+[size=4][b]Settings: BG3MemFix.ini[/b][/size]
+
+[code][BG3MemFix]
+; 0 = normal (default): attach result, Layer status, warnings, errors, crash records
+; 1 = verbose (debugging): also module list, allocator dumps, 30 s heartbeat
+LogVerbose = 0[/code]
+
+For a bug report: set `LogVerbose = 1`, reproduce the problem, then upload the whole `BG3MemFix.log` in the [b]Bugs[/b] tab.
 
 [line]
 
 [size=4][b]FAQ & Troubleshooting[/b][/size]
+
+[b]Q: Do I still need Native Mod Loader?[/b]
+A: No. v1.0.3 includes its own loader (LoaderFix). Native Mod Loader can stay installed for your other native mods; just keep `00_BG3MemFix.dll` in one place only.
 
 [b]Q: Does this work in Honour Mode or Multiplayer?[/b]
 A: Yes — [b]all game modes[/b] (Explorer, Balanced, Tactician, Honour Mode, Custom) and both Single-player and Multiplayer.
@@ -111,10 +132,13 @@ A: No. Keep Windows on default [b]System Managed Size[/b] on an SSD with normal 
 A: Yes. It does not consume 16 GB of physical RAM — memory commits in `4 MiB` chunks strictly as BG3 needs it, and Windows pages inactive background allocations to your SSD pagefile cleanly instead of crashing at `5.375 GiB`. Close heavy browser tabs/apps on 16 GB systems for smoothest performance.
 
 [b]Q: My `BG3MemFix.log` says `Attach type: LATE` and `Layer1=SKIPPED(LateAttach)`![/b]
-A: The game's allocator was already built when the DLL loaded. With [b]Native Mod Loader[/b]: make sure the file is still named [b]`00_BG3MemFix.dll`[/b] so it loads before other NativeMods, and delete any older `00_BG3MemoryFix.dll` from early test builds. With [b]YANML[/b]: this is expected — see [i]Native Mod Loader vs YANML[/i] above. (`Layer2` stays active as a fallback in both cases.)
+A: The DLL was loaded after the game had built its allocator — usually by YANML. Install the v1.0.3 zip (LoaderFix) and remove the copy from YANML's `Plugins` folder. With Native Mod Loader: keep the `00_` prefix and delete any older `00_BG3MemoryFix.dll`. (`Layer2` stays active as a fallback in all cases.)
 
-[b]Q: Does it work with YANML (Yet Another BG3 Native Mod Loader)?[/b]
-A: Partly. It loads safely and Layer 2 + the log work, but Layer 1 is usually skipped, so the stock 5,504 MiB ceiling stays. Use Native Mod Loader for the full fix.
+[b]Q: The log says `Another BG3MemFix copy is already active in this process`.[/b]
+A: The fix is installed twice (for example in `bin\LoaderFix\` and `bin\NativeMods\`). Only the first copy works; delete the other one.
+
+[b]Q: Where is the log?[/b]
+A: LoaderFix: `bin\LoaderFix\Logs\BG3MemFix.log`. Native Mod Loader: `bin\NativeMods\BG3MemFix.log`. YANML: `%LOCALAPPDATA%\Larian Studios\Baldur's Gate 3\Plugins\BG3MemFix.log`.
 
 [b]Q: What does this NOT fix?[/b]
 A: It only lifts BG3's `5.375 GiB` engine allocator limit. It cannot fix broken/outdated `.pak` mods, missing mod dependencies, or BG3's pre-main-menu `6x` recursive `using` stat override crash.
@@ -122,5 +146,6 @@ A: It only lifts BG3's `5.375 GiB` engine allocator limit. It cannot fix broken/
 [line]
 
 [b]Source Code & Checksums:[/b] [url=https://github.com/Alyciazsa/BG3-Memory-Fix]https://github.com/Alyciazsa/BG3-Memory-Fix[/url]
+[b]Loader Source (BG3 LoaderFix):[/b] [url=https://github.com/Alyciazsa/BG3-LoaderFix]https://github.com/Alyciazsa/BG3-LoaderFix[/url]
 [b]Related Tool (Modpack Sync for Co-op):[/b] [url=https://www.nexusmods.com/baldursgate3/mods/25251]BG3 Mod Sync Utility (#25251)[/url]
-[b]AI Development Tool:[/b] Built with [url=https://antigravity.google]Google Antigravity[/url].
+[b]AI Development Tool:[/b] Built with [url=https://claude.ai]Claude[/url] by Anthropic (AI-assisted; architecture, in-game testing and verification by the author). All code is open source on [url=https://github.com/Alyciazsa]GitHub[/url].

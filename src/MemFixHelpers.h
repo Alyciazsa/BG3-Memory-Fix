@@ -612,4 +612,64 @@ inline bool ResolveMemTargets(
     return true;
 }
 
+// ------------------------------------------------------------------------------------------------
+// BG3MemFix.ini: "LogVerbose = 0|1". The key is matched ignoring case and spaces, so "Log verbose = 1"
+// also works. Values 1/true/yes/on enable verbose logging; anything else is normal logging. Lines
+// starting with ';' or '#' and [section] headers are ignored. Returns true if the key was found.
+// ------------------------------------------------------------------------------------------------
+inline bool ParseLogVerbose(const char* text, size_t len, bool& outVerbose) noexcept {
+    outVerbose = false;
+    bool found = false;
+    size_t i = 0;
+    while (i < len) {
+        size_t end = i;
+        while (end < len && text[end] != '\n' && text[end] != '\r') {
+            ++end;
+        }
+        // Collapse the key (everything before '=') to lowercase letters/digits only.
+        char key[32]{};
+        size_t k = 0;
+        size_t p = i;
+        while (p < end && (text[p] == ' ' || text[p] == '\t')) {
+            ++p;
+        }
+        const bool comment = p < end && (text[p] == ';' || text[p] == '#' || text[p] == '[');
+        bool hasEq = false;
+        for (; !comment && p < end; ++p) {
+            const char c = text[p];
+            if (c == '=') {
+                hasEq = true;
+                ++p;
+                break;
+            }
+            if (c == ' ' || c == '\t' || c == '_' || c == '-') {
+                continue;
+            }
+            if (k + 1 < sizeof(key)) {
+                key[k++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+            }
+        }
+        if (!comment && hasEq && k == 10 && std::memcmp(key, "logverbose", 10) == 0) {
+            while (p < end && (text[p] == ' ' || text[p] == '\t' || text[p] == '"')) {
+                ++p;
+            }
+            char v[8]{};
+            size_t n = 0;
+            while (p < end && n + 1 < sizeof(v) && text[p] != ' ' && text[p] != '\t' && text[p] != ';' && text[p] != '#' &&
+                   text[p] != '"') {
+                const char c = text[p++];
+                v[n++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+            }
+            found = true;
+            outVerbose = (n == 1 && v[0] == '1') || (n == 4 && std::memcmp(v, "true", 4) == 0) ||
+                         (n == 3 && std::memcmp(v, "yes", 3) == 0) || (n == 2 && std::memcmp(v, "on", 2) == 0);
+        }
+        i = end;
+        while (i < len && (text[i] == '\n' || text[i] == '\r')) {
+            ++i;
+        }
+    }
+    return found;
+}
+
 } // namespace bg3fix

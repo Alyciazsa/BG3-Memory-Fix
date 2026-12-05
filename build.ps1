@@ -8,7 +8,7 @@ $Root       = $PSScriptRoot
 $BuildDir   = Join-Path $Root 'build'
 $ReleaseDir = Join-Path $Root 'release'
 $StageDir   = Join-Path $ReleaseDir 'stage'
-$ShareZip   = Join-Path $ReleaseDir 'BG3MemFix_v1.0.2_Universal.zip'
+$ShareZip   = Join-Path $ReleaseDir 'BG3MemFix_v1.0.3_Standalone.zip'
 
 New-Item -ItemType Directory -Path $BuildDir   -Force | Out-Null
 New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
@@ -181,18 +181,30 @@ if ($LASTEXITCODE -ne 0) {
     throw "test_memfix.exe failed (exit $LASTEXITCODE)"
 }
 
-Write-Host '[5/5] Packaging universal Nexus/GitHub release ZIP and verifying checksum...'
+Write-Host '[5/5] Packaging standalone release ZIP (LoaderFix version.dll + 00_BG3MemFix.dll + BG3MemFix.ini)...'
+# LoaderFix v1.0.0 = https://github.com/Alyciazsa/BG3-LoaderFix/releases/tag/v1.0.0 (the published binary).
+$LoaderDll = Join-Path $Root '..\BG3-LoaderFix\build\version.dll'
+$LoaderSha = '265E385165F850E51AAD4BE5F4CF4660862BFFDDBF440C4DAB954CDF681F8FB2'
+if (-not (Test-Path -LiteralPath $LoaderDll)) { throw "LoaderFix version.dll not found: $LoaderDll" }
+$loaderHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $LoaderDll).Hash
+if ($loaderHash -ne $LoaderSha) { throw "LoaderFix version.dll is not the published v1.0.0 binary ($loaderHash)" }
+
 if (Test-Path -LiteralPath $StageDir) {
     Remove-Item -LiteralPath $StageDir -Recurse -Force
 }
-$nativeModsStage = Join-Path $StageDir 'bin\NativeMods'
-New-Item -ItemType Directory -Path $nativeModsStage -Force | Out-Null
+$loaderStage = Join-Path $StageDir 'bin\LoaderFix'
+New-Item -ItemType Directory -Path $loaderStage -Force | Out-Null
 
 $memHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $MemDllOut).Hash
-Copy-Item -LiteralPath $MemDllOut -Destination (Join-Path $nativeModsStage '00_BG3MemFix.dll') -Force
+$iniSrc = Join-Path $Root 'BG3MemFix.ini'
+$iniHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $iniSrc).Hash
+Copy-Item -LiteralPath $LoaderDll -Destination (Join-Path $StageDir 'bin\version.dll') -Force
+Copy-Item -LiteralPath $MemDllOut -Destination (Join-Path $loaderStage '00_BG3MemFix.dll') -Force
+Copy-Item -LiteralPath $iniSrc -Destination (Join-Path $loaderStage 'BG3MemFix.ini') -Force
 Copy-Item -LiteralPath (Join-Path $Root 'README_Package.txt') -Destination (Join-Path $StageDir 'README.txt') -Force
 Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination (Join-Path $StageDir 'LICENSE') -Force
-"$memHash  bin/NativeMods/00_BG3MemFix.dll" | Set-Content -LiteralPath (Join-Path $StageDir 'SHA256.txt') -Encoding Ascii
+@("$loaderHash  bin/version.dll", "$memHash  bin/LoaderFix/00_BG3MemFix.dll", "$iniHash  bin/LoaderFix/BG3MemFix.ini") |
+    Set-Content -LiteralPath (Join-Path $StageDir 'SHA256.txt') -Encoding Ascii
 "$memHash  00_BG3MemFix.dll" | Set-Content -LiteralPath (Join-Path $ReleaseDir 'SHA256.txt') -Encoding Ascii
 
 if (Test-Path -LiteralPath $ShareZip) {
@@ -205,25 +217,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($ShareZip)
 try {
     $entryNames = @($zip.Entries | Where-Object { -not $_.FullName.EndsWith('/') -and -not $_.FullName.EndsWith('\') } | ForEach-Object { $_.FullName.Replace('\', '/') } | Sort-Object)
-    $expectedNames = @('bin/NativeMods/00_BG3MemFix.dll', 'LICENSE', 'README.txt', 'SHA256.txt')
+    $expectedNames = @('bin/LoaderFix/00_BG3MemFix.dll', 'bin/LoaderFix/BG3MemFix.ini', 'bin/version.dll', 'LICENSE', 'README.txt', 'SHA256.txt') | Sort-Object
     if (($entryNames -join ',') -ne ($expectedNames -join ',')) {
         throw "Unexpected ZIP entries: $($entryNames -join ', ')"
     }
-    $dllEntry = $zip.GetEntry('bin/NativeMods/00_BG3MemFix.dll')
-    if (-not $dllEntry) { $dllEntry = $zip.GetEntry('bin\NativeMods\00_BG3MemFix.dll') }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $stream = $dllEntry.Open()
-        try {
-            $zipDllHash = ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
-        } finally {
-            $stream.Dispose()
-        }
-    } finally {
-        $sha.Dispose()
-    }
-    if ($zipDllHash -ne $memHash) {
-        throw "ZIP DLL hash mismatch: $zipDllHash != $memHash"
+    foreach ($pair in @(@('bin/LoaderFix/00_BG3MemFix.dll', $memHash), @('bin/version.dll', $loaderHash), @('bin/LoaderFix/BG3MemFix.ini', $iniHash))) {
+        $e = $zip.GetEntry($pair[0]); if (-not $e) { $e = $zip.GetEntry($pair[0].Replace('/', '\')) }
+        $ms = New-Object System.IO.MemoryStream; $s = $e.Open(); $s.CopyTo($ms); $s.Dispose()
+        $h = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($ms.ToArray()))
+        if ($h -ne $pair[1]) { throw "ZIP hash mismatch for $($pair[0])" }
     }
 } finally {
     $zip.Dispose()
@@ -232,4 +234,5 @@ try {
 Write-Host ''
 Write-Host 'Build, PE verification, self-tests, and ZIP packaging succeeded:'
 Write-Host "  DLL:    $MemDllOut (SHA256: $memHash)"
+Write-Host "  Loader: $LoaderDll (SHA256: $loaderHash, LoaderFix v1.0.0)"
 Write-Host "  Zip:    $ShareZip"

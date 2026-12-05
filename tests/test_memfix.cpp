@@ -945,6 +945,93 @@ bool TestAtomicJumpPatch() {
     return ok;
 }
 
+bool TestIniParse() {
+    struct Case {
+        const char* text;
+        bool found;
+        bool verbose;
+    };
+    const Case cases[] = {
+        {"", false, false},
+        {"[BG3MemFix]\r\nLogVerbose=0\r\n", true, false},
+        {"[BG3MemFix]\r\nLogVerbose=1\r\n", true, true},
+        {"Log verbose = 1", true, true},
+        {"  log_VERBOSE\t=\tTrue ; comment", true, true},
+        {"LogVerbose = yes\n", true, true},
+        {"LogVerbose=on", true, true},
+        {"LogVerbose=2", true, false},
+        {"LogVerbose=10", true, false},
+        {"LogVerbose=", true, false},
+        {"; LogVerbose=1\n# LogVerbose=1\n[LogVerbose=1]", false, false},
+        {"LogVerbosity=1\nVerbose=1", false, false},
+        {"LogVerbose=1\nLogVerbose=0", true, false}, // last one wins
+        {"LogVerbose=\"1\"", true, true},
+    };
+    for (const Case& c : cases) {
+        bool verbose = true;
+        const bool found = bg3fix::ParseLogVerbose(c.text, std::strlen(c.text), verbose);
+        if (found != c.found || verbose != c.verbose) {
+            std::printf("FAIL: ParseLogVerbose(\"%s\") -> found=%d verbose=%d\n", c.text, found, verbose);
+            return false;
+        }
+    }
+    std::printf("PASS: BG3MemFix.ini LogVerbose parser (%zu cases)\n", sizeof(cases) / sizeof(cases[0]));
+    return true;
+}
+
+// Loads a copy of the DLL from <temp>\<sub>\ with an optional BG3MemFix.ini and returns the log text.
+bool LoadCopyAndReadLog(const wchar_t* sub, const char* ini, const wchar_t* logRel, std::string& log) {
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring buildDir(exePath);
+    buildDir.resize(buildDir.find_last_of(L"\\/") + 1);
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    wchar_t root[96]{};
+    std::swprintf(root, 96, L"bg3memfix_ini_%lu\\", GetCurrentProcessId());
+    const std::wstring base = std::wstring(tempRoot) + root;
+    const std::wstring dir = base + sub;
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring dll = dir + L"00_BG3MemFix.dll";
+    if (!CopyFileW((buildDir + L"00_BG3MemFix.dll").c_str(), dll.c_str(), FALSE)) {
+        return false;
+    }
+    if (ini) {
+        HANDLE h = CreateFileW((dir + L"BG3MemFix.ini").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        DWORD w = 0;
+        WriteFile(h, ini, static_cast<DWORD>(std::strlen(ini)), &w, nullptr);
+        CloseHandle(h);
+    }
+    HMODULE m = LoadLibraryW(dll.c_str());
+    if (m) {
+        FreeLibrary(m);
+    }
+    return m && ReadFileToString(dir + logRel, log);
+}
+
+bool TestLogLevelAndLoaderFixLogs() {
+    std::string normal, verbose, noIni, lf;
+    if (!LoadCopyAndReadLog(L"normal\\", "[BG3MemFix]\r\nLogVerbose = 0\r\n", L"BG3MemFix.log", normal) ||
+        !LoadCopyAndReadLog(L"verbose\\", "[BG3MemFix]\r\nLog verbose = 1\r\n", L"BG3MemFix.log", verbose) ||
+        !LoadCopyAndReadLog(L"noini\\", nullptr, L"BG3MemFix.log", noIni) ||
+        !LoadCopyAndReadLog(L"LoaderFix\\", nullptr, L"Logs\\BG3MemFix.log", lf)) {
+        std::printf("FAIL: log level test could not load a DLL copy or read its log\n");
+        return false;
+    }
+    const char* kModules = "Modules loaded before BG3MemFix";
+    const bool ok =
+        normal.find("Log level: normal (BG3MemFix.ini LogVerbose=0)") != std::string::npos &&
+        normal.find(kModules) == std::string::npos &&
+        verbose.find("Log level: VERBOSE") != std::string::npos && verbose.find(kModules) != std::string::npos &&
+        noIni.find("Log level: normal (BG3MemFix.ini not found") != std::string::npos &&
+        noIni.find(kModules) == std::string::npos &&
+        lf.find("session start") != std::string::npos;
+    std::printf(ok ? "PASS: Log level from BG3MemFix.ini (normal / verbose / no ini) and LoaderFix\\Logs redirect\n"
+                   : "FAIL: Log level from BG3MemFix.ini or LoaderFix\\Logs redirect\n");
+    return ok;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -959,6 +1046,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!TestLateAttachSwitch()) return 1;
     if (!TestLateAttachReserveChunk0Extension()) return 1;
     if (!TestAtomicJumpPatch()) return 1;
+    if (!TestIniParse()) return 1;
+    if (!TestLogLevelAndLoaderFixLogs()) return 1;
 
     std::wstring bg3BinDir;
     for (int i = 1; i + 1 < argc; ++i) {

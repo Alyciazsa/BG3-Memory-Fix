@@ -2,6 +2,22 @@
 
 All notable changes to **BG3 Memory Fix (`00_BG3MemFix.dll`)** are documented in this file.
 
+## [1.0.3] - 2026-12-05
+
+### Added
+- **Standalone package, no other loader needed.** The release zip now ships **[BG3 LoaderFix v1.0.0](https://github.com/Alyciazsa/BG3-LoaderFix)** (`bin\version.dll`), an early loader that loads `bin\LoaderFix\*.dll` at process start, plus `bin\LoaderFix\00_BG3MemFix.dll`. `bg3.exe` / `bg3_dx11.exe` import `VERSION.dll` at start-up and it is not a KnownDLL, so the DLL attaches **EARLY** (`Layer1=ACTIVE`) exactly like with Native Mod Loader, without replacing any game file. Works next to Native Mod Loader, Script Extender and YANML.
+- **`BG3MemFix.ini`** next to the DLL: `LogVerbose = 0` (default, normal log) or `1` (verbose). The key is matched ignoring case/spaces (`Log verbose = 1` works); `1/true/yes/on` enable verbose.
+- **One active copy per process:** if `00_BG3MemFix.dll` is installed in two places (e.g. `LoaderFix\` and `NativeMods\`), the second copy logs `Another BG3MemFix copy is already active in this process` and does nothing.
+
+### Changed
+- **Normal log by default.** Normal keeps the session header, attach result, `Attach type`, `Layer1`/`Layer2` status, late-attach reason, warnings/errors, rare allocator events (new stock chunk, commit failure, late switch, first Layer 2 spill), crash records and the detach summary. **Verbose** (`LogVerbose = 1`) adds the module list, `GA[...]` allocator dumps, 512 MiB commit milestones, Layer 2 spill counts and the 30 s heartbeat (`MODULE+` lines). The module table is still refreshed silently in normal mode so crash records keep module names.
+- **Logs under LoaderFix go to `bin\LoaderFix\Logs\`.** Under Native Mod Loader / YANML the log stays next to the DLL.
+- Late-attach hint now names LoaderFix or Native Mod Loader as the early loaders.
+
+### Tested
+- Steam Patch 8, Vulkan, with Native Mod Loader + Script Extender also installed (pre-release build without the `.ini` option): loaded from `bin\LoaderFix\` → `Attach type: EARLY ... PreAttachGA=0x0`, `Layer1=ACTIVE ReservedMiB=16384`, `Layer2=ACTIVE`; 1,580 MiB committed in `chunk[0]` at the main menu, `commitFail=0`.
+- Release build (with `BG3MemFix.ini`, `LogVerbose = 0`), LoaderFix v1.0.0 + Native Mod Loader + Script Extender installed, 10 LoaderFix plugins loaded: 3 game sessions on Steam Patch 8, one on Vulkan (`bg3.exe`) and two on DX11 (`bg3_dx11.exe`), including loading a save, normal play and starting a new game. Every session logged `Log level: normal`, `Layer1=ACTIVE ReservedMiB=16384` and `Layer2=ACTIVE`, with no warnings, errors or crash records.
+
 ## [1.0.2] - 2026-12-05
 
 ### Fixed

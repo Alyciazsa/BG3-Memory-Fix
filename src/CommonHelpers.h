@@ -160,13 +160,37 @@ inline void BuildLogPath(HMODULE hModule, const wchar_t* logFileName, wchar_t (&
     }
 
     const size_t dirLen = (lastSlash >= 0) ? static_cast<size_t>(lastSlash + 1) : 0;
-    if (dirLen + nameLen + 1 + 8 >= MAX_PATH) {
+
+    // Loaded by LoaderFix (<BG3>\bin\LoaderFix\<plugin>.dll): .log files go to LoaderFix\Logs\.
+    // Other files (e.g. .ini) and other loaders (NativeMods, YANML Plugins) keep the DLL's own folder.
+    static constexpr wchar_t kLoaderFolder[] = L"LoaderFix";
+    constexpr size_t kLoaderFolderLen = sizeof(kLoaderFolder) / sizeof(kLoaderFolder[0]) - 1;
+    bool toLogsDir = false;
+    if (dirLen >= kLoaderFolderLen + 1 && nameLen > 4) {
+        const wchar_t* ext = logFileName + nameLen - 4;
+        toLogsDir = ext[0] == L'.' && (ext[1] | 0x20) == L'l' && (ext[2] | 0x20) == L'o' && (ext[3] | 0x20) == L'g';
+        const size_t folderStart = dirLen - 1 - kLoaderFolderLen;
+        if (toLogsDir && folderStart > 0 && modPath[folderStart - 1] != L'\\' && modPath[folderStart - 1] != L'/') {
+            toLogsDir = false;
+        }
+        for (size_t i = 0; toLogsDir && i < kLoaderFolderLen; ++i) {
+            toLogsDir = (modPath[folderStart + i] | 0x20) == (kLoaderFolder[i] | 0x20);
+        }
+    }
+    const size_t subLen = toLogsDir ? 5 : 0; // "Logs\"
+
+    if (dirLen + subLen + nameLen + 1 + 8 >= MAX_PATH) {
         return;
     }
     if (dirLen > 0) {
         std::memcpy(outPath, modPath, dirLen * sizeof(wchar_t));
     }
-    std::memcpy(outPath + dirLen, logFileName, (nameLen + 1) * sizeof(wchar_t));
+    if (toLogsDir) {
+        std::memcpy(outPath + dirLen, L"Logs\\", 5 * sizeof(wchar_t));
+        outPath[dirLen + subLen] = L'\0';
+        CreateDirectoryW(outPath, nullptr);
+    }
+    std::memcpy(outPath + dirLen + subLen, logFileName, (nameLen + 1) * sizeof(wchar_t));
 }
 
 inline const wchar_t* GetModuleBaseName(HMODULE hModule, wchar_t (&buf)[MAX_PATH]) noexcept {

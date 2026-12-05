@@ -12,7 +12,7 @@
 
 namespace {
 
-constexpr char kVersion[] = "v1.0.2";
+constexpr char kVersion[] = "v1.0.3";
 constexpr uint64_t kChunk0Size = 16ULL * 1024ULL * 1024ULL * 1024ULL; // 16 GiB virtual arena
 constexpr size_t kRelaySize = 0x1000;                                 // 1 page: trampolines + detours (RX)
 constexpr size_t kMaxExecSections = 16;
@@ -47,6 +47,7 @@ std::atomic<int32_t> gLastChunkCount{-1};
 std::atomic<uint64_t> gCommitMilestone{0};
 std::atomic<uint64_t> gSuperpageCalls{0};
 HANDLE gHeartbeatThread = nullptr;
+HANDLE gInstanceMutex = nullptr;             // per-process "one active copy" claim
 
 // ------------------------------------------------------------------------------------------------
 // GlobalAllocator readers (used by attach/detach/heartbeat/crash lines)
@@ -97,7 +98,7 @@ void AppendState(bg3fix::LogBuffer& b) noexcept {
 }
 
 void LogGaDump(const char* tag) noexcept {
-    if (!gGA) {
+    if (!gGA || !bg3diag::gVerbose) {
         return;
     }
     bg3fix::LogBuffer b;
@@ -220,7 +221,8 @@ void* __fastcall Hook_GA_AllocSuperpage(void* ga) {
     }
     const uint64_t milestone = CommittedBytes() >> kCommitMilestoneShift;
     uint64_t seen = gCommitMilestone.load(std::memory_order_relaxed);
-    if (milestone > seen && gCommitMilestone.compare_exchange_strong(seen, milestone, std::memory_order_relaxed)) {
+    if (milestone > seen && gCommitMilestone.compare_exchange_strong(seen, milestone, std::memory_order_relaxed) &&
+        bg3diag::gVerbose) {
         LogEvent("COMMIT milestone (every 512 MiB of Layer 1 arena):");
     }
     return p;
@@ -232,7 +234,7 @@ void* __fastcall Hook_Pool_Alloc(void* poolMgr, size_t size, size_t align, size_
             *outWaste = 0;
         }
         const uint64_t n = gSpillCount.fetch_add(1ULL, std::memory_order_relaxed);
-        if (n == 0 || ((n + 1ULL) & n) == 0) { // first spill, then at powers of two
+        if (n == 0 || (bg3diag::gVerbose && ((n + 1ULL) & n) == 0)) { // first spill; verbose: also powers of two
             LogEvent(n == 0 ? "LAYER2 latched: all 16 chunks nearly full, small pool allocations now go to Large_Alloc:"
                             : "LAYER2 spill count reached a power of two:");
         }
@@ -249,6 +251,10 @@ DWORD WINAPI HeartbeatThread(LPVOID) {
     bool budgetNoticeWritten = false;
     for (;;) {
         Sleep(bg3diag::kHeartbeatMs);
+        if (!bg3diag::gVerbose) {
+            bg3diag::RefreshModuleTable(false, false); // normal log: keep crash symbolisation current, silently
+            continue;
+        }
         if (!bg3diag::PeriodicBudgetLeft()) {
             if (!budgetNoticeWritten) {
                 bg3diag::Line("HEARTBEAT stopped: this session already wrote 16 MiB of log. Events and crashes are still logged.");
@@ -262,10 +268,79 @@ DWORD WINAPI HeartbeatThread(LPVOID) {
     }
 }
 
+void ReleaseSingleInstance() noexcept;
+
 void CloseLogAfterError() noexcept {
+    ReleaseSingleInstance(); // only used on paths where nothing was patched
     if (bg3diag::gLog != INVALID_HANDLE_VALUE) {
         CloseHandle(bg3diag::gLog);
         bg3diag::gLog = INVALID_HANDLE_VALUE;
+    }
+}
+
+// BG3MemFix.ini next to the DLL (an .ini is never redirected to LoaderFix\Logs).
+struct IniResult {
+    bool fileFound = false;
+    bool keyFound = false;
+    bool verbose = false;
+};
+
+IniResult ReadIni(HMODULE hModule) noexcept {
+    IniResult r{};
+    wchar_t iniPath[MAX_PATH]{};
+    bg3fix::BuildLogPath(hModule, L"BG3MemFix.ini", iniPath);
+    if (!iniPath[0]) {
+        return r;
+    }
+    const HANDLE h = CreateFileW(iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return r;
+    }
+    r.fileFound = true;
+    char text[4096];
+    DWORD got = 0;
+    if (!ReadFile(h, text, sizeof(text), &got, nullptr)) {
+        got = 0;
+    }
+    CloseHandle(h);
+    r.keyFound = bg3fix::ParseLogVerbose(text, got, r.verbose);
+    return r;
+}
+
+// Per-process named mutex "Local\BG3MemFix.Active.<pid>". The handle is kept open for the life of the process.
+bool AcquireSingleInstance() noexcept {
+    wchar_t name[64] = L"Local\\BG3MemFix.Active.";
+    size_t len = 0;
+    while (name[len]) {
+        ++len;
+    }
+    wchar_t digits[16]{};
+    size_t nd = 0;
+    for (DWORD pid = GetCurrentProcessId(); nd == 0 || pid != 0; pid /= 10) {
+        digits[nd++] = static_cast<wchar_t>(L'0' + (pid % 10));
+    }
+    while (nd) {
+        name[len++] = digits[--nd];
+    }
+    name[len] = L'\0';
+    const HANDLE h = CreateMutexW(nullptr, FALSE, name);
+    if (!h) {
+        return true; // cannot tell; the signature scan still refuses to patch already-hooked code
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return false;
+    }
+    gInstanceMutex = h;
+    return true;
+}
+
+// Give up the claim when this copy patched nothing (unsupported binary) or is unloaded with FreeLibrary.
+void ReleaseSingleInstance() noexcept {
+    if (gInstanceMutex) {
+        CloseHandle(gInstanceMutex);
+        gInstanceMutex = nullptr;
     }
 }
 
@@ -274,7 +349,22 @@ void InstallOnAttach(HMODULE hModule) noexcept {
     uint64_t prevLogBytes = 0;
     bool logWasReset = false;
     bg3diag::gLog = bg3fix::OpenLogFile(gLogPath, true, bg3diag::kLogMaxBytesAtStart, &prevLogBytes, &logWasReset);
+    const IniResult ini = ReadIni(hModule);
+    bg3diag::gVerbose = ini.verbose;
     bg3diag::LogSessionHeader(kVersion, hModule, prevLogBytes, logWasReset);
+    bg3diag::Line(!ini.fileFound ? "Log level: normal (BG3MemFix.ini not found next to the DLL; LogVerbose=0 is the default)."
+                  : ini.verbose  ? "Log level: VERBOSE (BG3MemFix.ini LogVerbose=1): module list, allocator dumps, 30 s heartbeat."
+                  : ini.keyFound ? "Log level: normal (BG3MemFix.ini LogVerbose=0). Set LogVerbose=1 for debug logs."
+                                 : "Log level: normal (BG3MemFix.ini has no LogVerbose line; default 0).");
+
+    // One active copy per process: the same fix can be installed for more than one loader (LoaderFix,
+    // Native Mod Loader, YANML) from different paths. The first copy wins; later copies do nothing.
+    if (!AcquireSingleInstance()) {
+        bg3diag::Line("Another BG3MemFix copy is already active in this process (e.g. LoaderFix\\00_BG3MemFix.dll and"
+                      " NativeMods\\00_BG3MemFix.dll both installed). This copy does nothing; remove one of them.");
+        CloseLogAfterError();
+        return;
+    }
 
     const HMODULE hExe = GetModuleHandleW(nullptr);
     const uint64_t base = reinterpret_cast<uint64_t>(hExe);
@@ -593,7 +683,7 @@ void InstallOnAttach(HMODULE hModule) noexcept {
             b.PutStr("LATE Layer1 not enabled: ");
             b.PutStr(gLateSkipReason ? gLateSkipReason : "unknown");
             b.PutStr(". Game keeps the stock pool limit (no corruption). Load 00_BG3MemFix.dll with an early"
-                     " loader (Native Mod Loader) for the full fix.");
+                     " loader (LoaderFix or Native Mod Loader) for the full fix.");
         }
         bg3diag::End(b);
     }
@@ -610,7 +700,11 @@ void InstallOnAttach(HMODULE hModule) noexcept {
     if (gRelay) {
         gHeartbeatThread = CreateThread(nullptr, 64 * 1024, &HeartbeatThread, nullptr,
                                         STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-        bg3diag::Line(gHeartbeatThread ? "Heartbeat every 30 s enabled." : "WARNING: heartbeat thread not started.");
+        if (!gHeartbeatThread) {
+            bg3diag::Line("WARNING: heartbeat thread not started.");
+        } else if (bg3diag::gVerbose) {
+            bg3diag::Line("Heartbeat every 30 s enabled.");
+        }
     }
     bg3diag::Line("Attach complete.");
 }
@@ -651,6 +745,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID reserved) {
         InstallOnAttach(hModule);
     } else if (ulReasonForCall == DLL_PROCESS_DETACH) {
         LogOnDetach(reserved != nullptr);
+        if (reserved == nullptr) {
+            ReleaseSingleInstance();
+        }
     }
     return TRUE;
 }

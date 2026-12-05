@@ -33,6 +33,7 @@ inline constexpr size_t kMaxCachedModules = 384;
 // Log handle + line prefix
 // ------------------------------------------------------------------------------------------------
 inline HANDLE gLog = INVALID_HANDLE_VALUE;
+inline bool gVerbose = false; // BG3MemFix.ini LogVerbose=1: module list, allocator dumps, heartbeat lines
 inline std::atomic<uint64_t> gBytesThisSession{0};
 
 // "[2026-12-05 01:23:45.678 T01234] "
@@ -340,8 +341,12 @@ inline void LogSessionHeader(const char* version, HMODULE hSelf, uint64_t prevLo
     PutMemoryStatus(b);
     End(b);
 
-    Line("Modules loaded before BG3MemFix (shows which loader/proxy brought us in):");
-    RefreshModuleTable(true, false);
+    if (gVerbose) {
+        Line("Modules loaded before BG3MemFix (shows which loader/proxy brought us in):");
+        RefreshModuleTable(true, false);
+    } else {
+        RefreshModuleTable(false, false); // still needed to name modules in crash records
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
