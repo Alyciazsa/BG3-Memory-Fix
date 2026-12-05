@@ -222,13 +222,14 @@ On the author's test PC (Patch 8, Vulkan, Script Extender v33, large modlist), t
 Open `<BG3 Install Folder>\bin\NativeMods\BG3MemFix.log` after launching the game:
 
 ```text
-[2026-11-24 23:30:00] ATTACH bg3.exe Mode=UniversalAOB Base=0x00007FF620000000 TS=0x6AB1367E Size=0x0683F000 ScanMs=22 Relay=0x00007FF61FF80000
-[2026-11-24 23:30:00]   ResolvedRVAs GA_Get=0x04120630 Superpage=0x041A6890 PoolCtor=0x041BD160 PoolBind=0x041BD750 PoolAlloc=0x041BEB10 LargeAlloc=0x041ABD70 GlobalPtr=0x062D4930 GlobalBuf=0x063D88A0
-[2026-11-24 23:30:00]   Layer1=ACTIVE PreAttachGA=0x0 PostAttachGA=0x00007FF6263D88A0 Chunk0=0x0000020000000000 ReservedMiB=16384 InitCommittedMiB=8
-[2026-11-24 23:30:00]   Layer2=ACTIVE
+[2026-12-05 08:26:53.340 T36644] Exe=bg3.exe Base=0x7FF689820000 TimeDateStamp=0x6AB1367E SizeOfImage=0x0683F000 ExecSections=1 ScanMs=78
+[2026-12-05 08:26:53.340 T36644] ResolvedRVAs GA_Get=0x4120630 Superpage=0x41A6890 PoolCtor=0x41BD160 PoolBind=0x41BD750 PoolAlloc=0x41BEB10 LargeAlloc=0x41ABD70 GlobalPtr=0x62D4930 GlobalBuf=0x63D88A0
+[2026-12-05 08:26:53.340 T36644] Attach type: EARLY (game allocator not built yet - Native Mod Loader / proxy DLL) PreAttachGA=0x0
+[2026-12-05 08:26:53.341 T36644] Layer1=ACTIVE PostAttachGA=0x7FF68FBF88A0 ArenaBase=0x23BEED20000 ReservedMiB=16384 InitCommittedMiB=8
+[2026-12-05 08:26:53.341 T36644] Layer2=ACTIVE
 ```
 
-*(What to look for: `Layer1=ACTIVE PreAttachGA=0x0` and `Layer2=ACTIVE`. Note that if the game's allocator was already built when the DLL loaded (`Attach type: LATE`, `PreAttachGA != 0`), `Layer1` reports `ACTIVE(LateAttach:GrowChunk0)` or `SKIPPED(LateAttach)` with the reason, while `Layer2` stays `ACTIVE` — with Native Mod Loader, double-check your `00_` prefix; with YANML, see [Loader Compatibility](#-loader-compatibility-native-mod-loader-vs-yanml-v102).)*
+*(What to look for: `Attach type: EARLY ... PreAttachGA=0x0`, `Layer1=ACTIVE` and `Layer2=ACTIVE`. Note that if the game's allocator was already built when the DLL loaded (`Attach type: LATE`, `PreAttachGA != 0`), `Layer1` reports `ACTIVE(LateAttach:GrowChunk0)` or `SKIPPED(LateAttach)` with the reason, while `Layer2` stays `ACTIVE` — with Native Mod Loader, double-check your `00_` prefix; with YANML, see [Loader Compatibility](#-loader-compatibility-native-mod-loader-vs-yanml-v102).)*
 
 ### Uninstall
 
