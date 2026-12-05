@@ -13,6 +13,11 @@ All notable changes to **BG3 Memory Fix (`00_BG3MemFix.dll`)** are documented in
 - **Verbose diagnostics:** session header (version/build, PID, exe/DLL paths, command line, OS build, CPUs, physical/commit memory), every module loaded before us and every module loaded later (`MODULE+`), full GlobalAllocator dump (chunk table + raw header) at attach/detach, late-attach decision details, events for new stock chunks, every 512 MiB of arena commit, Layer 2 latch, commit failures (with GetLastError), a 30 s heartbeat (allocator + system/process memory), and a **first-chance crash record** (code, module+offset, AV target, registers, allocator state, memory, unwound stack) for up to 8 fatal-class exceptions per session. The crash logger never handles exceptions, so the game's own crash handling is unchanged.
 - DLL is pinned once hooks/crash logger are installed.
 
+### Loader compatibility (measured with this build)
+- **Native Mod Loader:** early attach, `Layer1=ACTIVE` (16 GiB `chunk[0]`) + `Layer2=ACTIVE` — full fix. Tested to the main menu with 2,612 MiB committed in `chunk[0]`, zero commit failures.
+- **YANML:** late attach. Layer 1 was skipped in all 11 test sessions (10× range after `chunk[0]` in use, 1× only 266 MiB free), so only Layer 2 and diagnostics were active and the stock 5,504 MiB ceiling stayed. See README "Loader Compatibility".
+- Docs: README FAQ no longer claims YANML gets `Layer1=ACTIVE(LateAttach)` via an extra chunk (that was the `v1.0.1` method that corrupted the heap).
+
 ## [1.0.0] - 2026-11-24
 
 ### Added

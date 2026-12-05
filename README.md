@@ -156,13 +156,56 @@ Instead of hardcoding version-locked RVAs (`TimeDateStamp` / `SizeOfImage`), `00
 
 ---
 
+## 🔌 Loader Compatibility: Native Mod Loader vs YANML (`v1.0.2`)
+
+**Short version:** use the original **[Native Mod Loader (NML, Nexus #944)](https://www.nexusmods.com/baldursgate3/mods/944)** for the full fix. Under **Yet Another BG3 Native Mod Loader (YANML, Nexus #3052)** the DLL loads and works **only partly**: Layer 2 and the diagnostics are active, but Layer 1 (the part that actually removes the `5.375 GiB` ceiling) normally cannot be enabled.
+
+| | **Native Mod Loader** (`bin\NativeMods\`) | **YANML** (`%LOCALAPPDATA%\Larian Studios\Baldur's Gate 3\Plugins\`) |
+| :--- | :--- | :--- |
+| When `00_BG3MemFix.dll` loads | During process start-up (NML is a proxy for `bink2w64.dll`) | After the game is already running (YANML starts the game, waits for it, then injects) |
+| Game allocator at that moment | **Not built yet** (`PreAttachGA=0x0`) | **Already built** by the game (`PreAttachGA=0x7FF6…`, stock `chunk[0]` = 1,664 MiB in use) |
+| Log line | `Attach type: EARLY` | `Attach type: LATE` |
+| **Layer 1** (16 GiB `chunk[0]`) | ✅ `Layer1=ACTIVE` | ⚠️ Only if the address range right after the game's `chunk[0]` is free and ≥ 1 GiB: `Layer1=ACTIVE(LateAttach:GrowChunk0)`. Otherwise `Layer1=SKIPPED(LateAttach)` |
+| **Layer 2** (`Pool_Alloc` spill net) | ✅ `Layer2=ACTIVE` | ✅ `Layer2=ACTIVE` |
+| Diagnostic log + crash record | ✅ | ✅ |
+| Allocator ceiling | **Lifted** (16 GiB `chunk[0]`, committed on demand) | **Stock `5,504 MiB`** whenever Layer 1 is skipped |
+
+### Why it works with Native Mod Loader
+
+NML loads every `NativeMods\*.dll` while `bg3.exe` is still starting, before the game calls `GA_Get` for the first time. `00_BG3MemFix.dll` therefore builds `ls::GlobalAllocator` itself, with a 16 GiB `chunk[0]` (reserved, committed in 4 MiB steps). The game then simply uses that allocator. In the author's test (Patch 8, Vulkan, large modlist) the process had 9 MiB private memory when the DLL attached, and the game later committed **2,612 MiB** into the 16 GiB `chunk[0]` by the main menu, with zero commit failures.
+
+### Why Layer 1 normally can't work with YANML
+
+1. **The allocator already exists.** YANML injects its plugins after the game has started (in the author's test, ~2 s after Script Extender loaded; ~2 GiB private memory already in use). `ls::GlobalAllocator` has been built by the game with its stock 1,664 MiB `chunk[0]`, and memory has already been handed out from it, so it cannot be replaced.
+2. **Extra chunks can't be bigger than 256 MiB.** The game decides whether a pointer belongs to its pool with a range check over the chunk table. For `chunks[1..15]` the size is **hard-coded as 256 MiB**, and that check is inlined about 18,000 times in `bg3.exe` (every `operator delete` / size path), so it cannot be hooked. `v1.0.1` put its 16 GiB arena into a chunk slot ≥ 1: pool blocks above the first 256 MiB were then freed through the wrong heap → heap corruption → save loads died at ~83%. **`v1.0.2` removes that.**
+3. **The only safe way is to grow `chunk[0]` in place.** `chunk[0]` is the only chunk whose size (`GA+0xD0`) the game reads at run time. `v1.0.2` reserves the free address range **directly after** the game's `chunk[0]`, raises its size under the allocator lock, and moves the bump cursor there when the stock 1,664 MiB runs out.
+4. **That address range is usually taken.** By the time YANML injects the DLL, other memory allocations already sit right after `chunk[0]`. On the author's PC Layer 1 could be enabled in **0 of 11** YANML sessions: 10× `address range after chunk0 is already in use`, 1× `free range after chunk0 too small` (266 MiB free, minimum 1 GiB). The DLL then leaves the allocator untouched (no corruption) and logs the reason.
+
+### What still works under YANML
+
+- **Layer 2:** once all 16 stock chunks are in use and less than 32 MiB (256 superpages) is left, small pool requests (`size <= 0x800`, `align <= 0x40`) are latched to `Large_Alloc` instead of the exhausted pool.
+- **Diagnostics:** `BG3MemFix.log` (session header, allocator state, 30 s heartbeat, first-chance crash record) works the same as with NML.
+- **Layer 1 in the rare case** that the range after `chunk[0]` is free (`Layer1=ACTIVE(LateAttach:GrowChunk0)`).
+
+### What a partial fix means for you
+
+- **Modlists that stay under `5,504 MiB`** in the game allocator: no difference — nothing hits the ceiling in either loader.
+- **Modlists that need more** (very large modlists, late-game saves, long sessions): with Layer 1 skipped the stock ceiling of `1,664 MiB + 15 × 256 MiB = 5,504 MiB` is still in place. Layer 2 only reroutes small (≤ 2 KiB) pool requests; anything else that needs a new 128 KiB superpage after the 16th chunk is full still reaches the game's own out-of-memory path → **the same 75–100% save-load / late-game crash this mod exists to prevent**, possibly a little later than without the DLL.
+- **How to check:** open `%LOCALAPPDATA%\Larian Studios\Baldur's Gate 3\Plugins\BG3MemFix.log`. `Layer1=SKIPPED(LateAttach)` plus `LATE Layer1 not enabled: <reason>` means you only have Layer 2. If you need the full fix, use Native Mod Loader.
+
+### Known issue seen with YANML on the author's PC (not caused by this DLL)
+
+On the author's test PC (Patch 8, Vulkan, Script Extender v33, large modlist), the game crashed at ~95% of the main-menu load under YANML (game exit code `-36863`, inside Larian's Khonsu script engine) — **also with only one unrelated plugin installed and `00_BG3MemFix.dll` removed.** The same modlist and plugins reached the main menu under Native Mod Loader. If you see this, it is not caused by `00_BG3MemFix.dll`.
+
+---
+
 ## 🚀 Step-by-Step Installation Guide
 
 1. **Install Prerequisites:**
    - Install **[Native Mod Loader (Nexus #944)](https://www.nexusmods.com/baldursgate3/mods/944)** into `<BG3 Install Folder>\bin\` (`bink2w64.dll` + `bink2w64_original.dll`).
    - Make sure **[Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)** is installed (required by Native Mod Loader).
 2. **Download `BG3MemFix`:**
-   - Grab `BG3MemFix_v1.0.0_Universal.zip` from **[GitHub Releases](https://github.com/Alyciazsa/BG3-Memory-Fix/releases/latest)** or **[Nexus Mods #26927](https://www.nexusmods.com/baldursgate3/mods/26927)**.
+   - Grab `BG3MemFix_v1.0.2_Universal.zip` from **[GitHub Releases](https://github.com/Alyciazsa/BG3-Memory-Fix/releases/latest)** or **[Nexus Mods #26927](https://www.nexusmods.com/baldursgate3/mods/26927)**.
 3. **Extract to Your BG3 `bin\NativeMods\` Folder:**
    - Make sure **Baldur's Gate 3 is closed**.
    - Place `00_BG3MemFix.dll` at:
@@ -185,7 +228,7 @@ Open `<BG3 Install Folder>\bin\NativeMods\BG3MemFix.log` after launching the gam
 [2026-11-24 23:30:00]   Layer2=ACTIVE
 ```
 
-*(What to look for: `Layer1=ACTIVE PreAttachGA=0x0` and `Layer2=ACTIVE`. Note that if another DLL initialized `ls::GlobalAllocator` first so `PreAttachGA != 0`, `Layer1` safely reports `SKIPPED` while `Layer2` stays `ACTIVE` — double-check your `00_` prefix.)*
+*(What to look for: `Layer1=ACTIVE PreAttachGA=0x0` and `Layer2=ACTIVE`. Note that if the game's allocator was already built when the DLL loaded (`Attach type: LATE`, `PreAttachGA != 0`), `Layer1` reports `ACTIVE(LateAttach:GrowChunk0)` or `SKIPPED(LateAttach)` with the reason, while `Layer2` stays `ACTIVE` — with Native Mod Loader, double-check your `00_` prefix; with YANML, see [Loader Compatibility](#-loader-compatibility-native-mod-loader-vs-yanml-v102).)*
 
 ### Uninstall
 
@@ -211,9 +254,9 @@ Yes, with caveats:
 - With **16 GB RAM** + a heavy modlist where BG3 commits `6–8+ GiB` and Windows + GPU + Discord/browser are running, Windows will page inactive background pages to your **SSD pagefile** instead of crashing BG3 at `5.375 GiB`. Closing heavy browser tabs helps keep frame times smooth if physical RAM fills up.
 
 ### 4. Which loaders, editions & updates are supported?
-- **Loaders (`v1.0.1`+):** Works with both the original **[Native Mod Loader (`bink2w64.dll`)](https://www.nexusmods.com/baldursgate3/mods/944)** (`Layer1=ACTIVE`) **and** **Yet Another BG3 Native Mod Loader (YANML)** (`Layer1=ACTIVE(LateAttach)` — automatically injects the `16 GiB` on-demand arena into the next chunk slot even if injected after startup).
+- **Loaders:** **[Native Mod Loader (`bink2w64.dll`)](https://www.nexusmods.com/baldursgate3/mods/944)** — full fix (`Layer1=ACTIVE`, `Layer2=ACTIVE`). **Yet Another BG3 Native Mod Loader (YANML)** — partial fix: `Layer2=ACTIVE`, Layer 1 only when the address range after the game's `chunk[0]` is free (`ACTIVE(LateAttach:GrowChunk0)`), usually `SKIPPED(LateAttach)`. See [Loader Compatibility](#-loader-compatibility-native-mod-loader-vs-yanml-v102). *(The `v1.0.1` YANML method of adding a 16 GiB arena as an extra chunk corrupted the heap and was removed in `v1.0.2`.)*
 - **Steam & GOG**, **Vulkan (`bg3.exe`)** and **DirectX 11 (`bg3_dx11.exe`)**, tested on Patch 8 (`v4.76.31.656`).
-- **Missing `DETACH` line in `BG3MemFix.log`:** Normal on BG3/DX11 — BG3 often fast-exits via `TerminateProcess` without calling `DLL_PROCESS_DETACH`. As long as `ATTACH` shows `Layer1=ACTIVE` (or `ACTIVE(LateAttach)`) and `Layer2=ACTIVE`, both layers are active for the whole session.
+- **Missing `DETACH` line in `BG3MemFix.log`:** Normal on BG3/DX11 — BG3 often fast-exits via `TerminateProcess` without calling `DLL_PROCESS_DETACH`. As long as the log shows `Layer1=ACTIVE` (or `ACTIVE(LateAttach:GrowChunk0)`) and `Layer2=ACTIVE`, both layers are active for the whole session.
 - Because it scans executable PE sections dynamically using 6 AOB signatures + structural cross-checks, it works automatically across stores and survives minor hotfixes that only shift addresses. If a major future patch alters Larian's allocator code, it **fails closed**, logs the reason in `BG3MemFix.log`, and refuses to patch rather than risking corruption.
 
 ### 5. What does this mod NOT fix?
